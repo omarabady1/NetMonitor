@@ -7,6 +7,7 @@ mod flow_listener;
 mod iphelper;
 mod monitor;
 mod packet_counter;
+pub mod pipe_security;
 mod process;
 mod shaper;
 

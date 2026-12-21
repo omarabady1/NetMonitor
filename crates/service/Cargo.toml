@@ -12,10 +12,24 @@ path = "src/main.rs"
 protocol.workspace = true
 engine.workspace = true
 platform-windows.workspace = true
+storage.workspace = true
 anyhow.workspace = true
+bytes.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = [
+    "rt-multi-thread",
+    "net",
+    "sync",
+    "time",
+    "macros",
+] }
+tokio-util.workspace = true
 tracing.workspace = true
+tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+windows-service.workspace = true
