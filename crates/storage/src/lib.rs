@@ -744,7 +744,7 @@ fn parse_alert_period(raw: &str) -> AlertPeriod {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::{SpeedUnit, ThemePreference};
+    use protocol::{SpeedUnit, TaskbarDisplayMode, ThemePreference};
 
     #[test]
     fn rules_global_and_paused_persist_in_policy() {
@@ -792,6 +792,8 @@ mod tests {
             retention_hour_days: 180,
             start_with_windows: true,
             minimize_to_tray: false,
+            show_taskbar_speed: false,
+            taskbar_display_mode: TaskbarDisplayMode::DownloadAndUpload,
         };
         store.update_settings(&updated).expect("save settings");
         assert_eq!(store.get_settings().expect("reload"), updated);

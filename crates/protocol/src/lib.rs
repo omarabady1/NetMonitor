@@ -235,6 +235,18 @@ pub enum SpeedUnit {
     BitsPerSec,
 }
 
+/// Display mode for the embedded Windows taskbar speed meter.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS,
+)]
+pub enum TaskbarDisplayMode {
+    /// Show live download speed on a single compact line.
+    #[default]
+    DownloadOnly,
+    /// Show live download and upload speeds on two compact lines.
+    DownloadAndUpload,
+}
+
 /// Persistent user-configurable application settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Settings {
@@ -256,6 +268,12 @@ pub struct Settings {
     /// Whether closing the UI window hides it to the system tray.
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    /// Whether to display a live speed readout in the Windows taskbar.
+    #[serde(default = "default_true")]
+    pub show_taskbar_speed: bool,
+    /// Display mode for the embedded Windows taskbar speed readout.
+    #[serde(default)]
+    pub taskbar_display_mode: TaskbarDisplayMode,
 }
 
 fn default_minute_days() -> u32 {
@@ -275,6 +293,8 @@ impl Default for Settings {
             retention_hour_days: default_hour_days(),
             start_with_windows: false,
             minimize_to_tray: true,
+            show_taskbar_speed: true,
+            taskbar_display_mode: TaskbarDisplayMode::DownloadOnly,
         }
     }
 }
@@ -559,5 +579,17 @@ mod tests {
         assert!(client_ts.contains("Hello"));
         assert!(server_ts.contains("Response"));
         assert!(server_ts.contains("Event"));
+    }
+
+    #[test]
+    fn settings_deserializes_legacy_json_with_taskbar_defaults() {
+        let legacy = r#"{"theme":"Dark","speed_unit":"BytesPerSec"}"#;
+        let parsed: Settings =
+            serde_json::from_str(legacy).expect("parse legacy settings");
+        assert!(parsed.show_taskbar_speed);
+        assert_eq!(
+            parsed.taskbar_display_mode,
+            TaskbarDisplayMode::DownloadOnly
+        );
     }
 }

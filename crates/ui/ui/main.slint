@@ -42,6 +42,8 @@ export component MainWindow inherits Window {
     in-out property <int> speed-unit-index: 0;
     in-out property <bool> start-with-windows: false;
     in-out property <bool> minimize-to-tray: true;
+    in-out property <bool> show-taskbar-speed: true;
+    in-out property <int> taskbar-display-mode-index: 0;
     in-out property <string> retention-minute-days: "7";
     in-out property <string> retention-hour-days: "90";
     in-out property <string> retention-saved-notice: "";
@@ -151,6 +153,8 @@ export component MainWindow inherits Window {
     callback speed-unit-selected(int);
     callback start-with-windows-toggled(bool);
     callback minimize-to-tray-toggled(bool);
+    callback show-taskbar-speed-toggled(bool);
+    callback taskbar-display-mode-selected(int);
     callback save-retention();
     callback quit-requested();
     callback dismiss-error();
@@ -373,6 +377,8 @@ export component MainWindow inherits Window {
                 speed-unit-index <=> root.speed-unit-index;
                 start-with-windows <=> root.start-with-windows;
                 minimize-to-tray <=> root.minimize-to-tray;
+                show-taskbar-speed <=> root.show-taskbar-speed;
+                taskbar-display-mode-index <=> root.taskbar-display-mode-index;
                 retention-minute-days <=> root.retention-minute-days;
                 retention-hour-days <=> root.retention-hour-days;
                 retention-saved-notice: root.retention-saved-notice;
@@ -381,6 +387,8 @@ export component MainWindow inherits Window {
                 speed-unit-selected(idx) => { root.speed-unit-selected(idx); }
                 start-with-windows-toggled(v) => { root.start-with-windows-toggled(v); }
                 minimize-to-tray-toggled(v) => { root.minimize-to-tray-toggled(v); }
+                show-taskbar-speed-toggled(v) => { root.show-taskbar-speed-toggled(v); }
+                taskbar-display-mode-selected(idx) => { root.taskbar-display-mode-selected(idx); }
                 save-retention => { root.save-retention(); }
                 quit-requested => { root.quit-requested(); }
             }

@@ -15,6 +15,8 @@ export component SettingsPage inherits ScrollView {
     in-out property <int> speed-unit-index: 0;
     in-out property <bool> start-with-windows: false;
     in-out property <bool> minimize-to-tray: true;
+    in-out property <bool> show-taskbar-speed: true;
+    in-out property <int> taskbar-display-mode-index: 0;
     in-out property <string> retention-minute-days: "7";
     in-out property <string> retention-hour-days: "90";
     in property <string> retention-saved-notice: "";
@@ -23,6 +25,8 @@ export component SettingsPage inherits ScrollView {
     callback speed-unit-selected(int);
     callback start-with-windows-toggled(bool);
     callback minimize-to-tray-toggled(bool);
+    callback show-taskbar-speed-toggled(bool);
+    callback taskbar-display-mode-selected(int);
     callback save-retention();
     callback quit-requested();
 
@@ -202,6 +206,67 @@ export component SettingsPage inherits ScrollView {
                         checked: root.minimize-to-tray;
                         toggled => {
                             root.minimize-to-tray-toggled(!root.minimize-to-tray);
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 16px;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: "Show speed in Windows taskbar";
+                            font-size: 13px;
+                            font-weight: 500;
+                            color: Theme.text-primary;
+                        }
+                        Text {
+                            text: "Display live network speed directly on the taskbar next to the system tray";
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                        }
+                    }
+
+                    Switch {
+                        checked: root.show-taskbar-speed;
+                        toggled => {
+                            root.show-taskbar-speed-toggled(!root.show-taskbar-speed);
+                        }
+                    }
+                }
+
+                if root.show-taskbar-speed : HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 16px;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: "Taskbar readout layout";
+                            font-size: 13px;
+                            font-weight: 500;
+                            color: Theme.text-primary;
+                        }
+                        Text {
+                            text: "Choose a compact single-line download speed or two-line download & upload";
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                        }
+                    }
+
+                    ComboBox {
+                        width: 196px;
+                        model: ["Download only", "Download & Upload"];
+                        current-index <=> root.taskbar-display-mode-index;
+                        selected => {
+                            root.taskbar-display-mode-selected(root.taskbar-display-mode-index);
                         }
                     }
                 }

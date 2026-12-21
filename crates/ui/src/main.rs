@@ -10,6 +10,7 @@ mod icons;
 mod ipc;
 mod notify;
 mod single_instance;
+mod taskbar_widget;
 mod tray;
 
 use std::cell::RefCell;
@@ -21,6 +22,7 @@ use tracing_subscriber::EnvFilter;
 use crate::controller::UiController;
 use crate::ipc::IpcClient;
 use crate::single_instance::SingleInstanceGuard;
+use crate::taskbar_widget::{TaskbarCommand, TaskbarWidgetHandle};
 use crate::tray::{TrayCommand, TrayHandle};
 
 slint::include_modules!();
@@ -59,13 +61,25 @@ fn main() -> anyhow::Result<()> {
         });
     });
 
-    let controller =
-        Rc::new(RefCell::new(UiController::new(&win, ipc, tray.clone())));
+    let win_weak_tb = win.as_weak();
+    let taskbar = TaskbarWidgetHandle::start(move |cmd| {
+        let win_weak = win_weak_tb.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            handle_taskbar_command(&win_weak, cmd);
+        });
+    });
+
+    let controller = Rc::new(RefCell::new(UiController::new(
+        &win,
+        ipc,
+        tray.clone(),
+        taskbar.clone(),
+    )));
     EVENT_CONTROLLER.with(|cell| {
         *cell.borrow_mut() = Some(Rc::clone(&controller));
     });
 
-    wire_callbacks(&win, &controller, &tray);
+    wire_callbacks(&win, &controller, &tray, &taskbar);
     wire_close_handler(&win, &controller);
 
     if !start_minimized {
@@ -73,6 +87,7 @@ fn main() -> anyhow::Result<()> {
     }
     slint::run_event_loop_until_quit()?;
 
+    taskbar.shutdown();
     tray.shutdown();
     EVENT_CONTROLLER.with(|cell| {
         *cell.borrow_mut() = None;
@@ -115,6 +130,42 @@ fn handle_tray_command(win_weak: &slint::Weak<MainWindow>, cmd: TrayCommand) {
     }
 }
 
+fn handle_taskbar_command(
+    win_weak: &slint::Weak<MainWindow>,
+    cmd: TaskbarCommand,
+) {
+    match cmd {
+        TaskbarCommand::ShowWindow => {
+            handle_tray_command(win_weak, TrayCommand::ShowWindow);
+        }
+        TaskbarCommand::ToggleMode => {
+            if let Some(win) = win_weak.upgrade() {
+                EVENT_CONTROLLER.with(|cell| {
+                    if let Some(ctrl) = cell.borrow().as_ref() {
+                        ctrl.borrow_mut().toggle_taskbar_mode(&win);
+                    }
+                });
+            }
+        }
+        TaskbarCommand::TogglePause => {
+            handle_tray_command(win_weak, TrayCommand::TogglePause);
+        }
+        TaskbarCommand::HideWidget => {
+            if let Some(win) = win_weak.upgrade() {
+                EVENT_CONTROLLER.with(|cell| {
+                    if let Some(ctrl) = cell.borrow().as_ref() {
+                        ctrl.borrow_mut()
+                            .on_show_taskbar_speed_toggled(&win, false);
+                    }
+                });
+            }
+        }
+        TaskbarCommand::Quit => {
+            let _ = slint::quit_event_loop();
+        }
+    }
+}
+
 fn wire_close_handler(
     win: &MainWindow,
     controller: &Rc<RefCell<UiController>>,
@@ -134,6 +185,7 @@ fn wire_callbacks(
     win: &MainWindow,
     controller: &Rc<RefCell<UiController>>,
     tray: &TrayHandle,
+    taskbar: &TaskbarWidgetHandle,
 ) {
     {
         let ctrl = Rc::clone(controller);
@@ -355,6 +407,24 @@ fn wire_callbacks(
     {
         let ctrl = Rc::clone(controller);
         let weak = win.as_weak();
+        win.on_show_taskbar_speed_toggled(move |enabled| {
+            if let Some(w) = weak.upgrade() {
+                ctrl.borrow_mut().on_show_taskbar_speed_toggled(&w, enabled);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        let weak = win.as_weak();
+        win.on_taskbar_display_mode_selected(move |idx| {
+            if let Some(w) = weak.upgrade() {
+                ctrl.borrow_mut().on_taskbar_display_mode_selected(&w, idx);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        let weak = win.as_weak();
         win.on_save_retention(move || {
             if let Some(w) = weak.upgrade() {
                 ctrl.borrow_mut().on_save_retention(&w);
@@ -363,7 +433,9 @@ fn wire_callbacks(
     }
     {
         let tray = tray.clone();
+        let taskbar = taskbar.clone();
         win.on_quit_requested(move || {
+            taskbar.shutdown();
             tray.shutdown();
             let _ = slint::quit_event_loop();
         });

@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use protocol::{
     AlertFiredEvent, AlertPeriod, AlertRule, AppKey, AppTraffic,
     AppUsageSummary, GlobalLimit, RequestPayload, Rule, Settings, Snapshot,
-    SpeedUnit, ThemePreference, UsageGranularity, UsageReport,
+    SpeedUnit, TaskbarDisplayMode, ThemePreference, UsageGranularity,
+    UsageReport,
 };
 use slint::{ModelRc, SharedString, VecModel};
 
@@ -17,12 +18,13 @@ use crate::chart::{
 };
 use crate::format::{
     display_name_from_key, format_alert_period, format_bytes, format_speed,
-    format_utc_hms, parse_bytes_threshold, parse_limit_input,
-    split_limit_for_input,
+    format_speed_compact, format_utc_hms, parse_bytes_threshold,
+    parse_limit_input, split_limit_for_input,
 };
 use crate::icons::IconCache;
 use crate::ipc::{IpcClient, UiEvent};
 use crate::notify;
+use crate::taskbar_widget::{TaskbarWidgetHandle, TaskbarWidgetState};
 use crate::tray::TrayHandle;
 use crate::{
     AlertHistoryRow, AlertRow, AppRow, MainWindow, RuleRow, UsageAppRow,
@@ -44,6 +46,7 @@ const MS_PER_DAY: u64 = 86_400_000;
 pub struct UiController {
     ipc: IpcClient,
     tray: TrayHandle,
+    taskbar: TaskbarWidgetHandle,
     icons: IconCache,
     apps_model: Rc<VecModel<AppRow>>,
     rules_model: Rc<VecModel<RuleRow>>,
@@ -85,7 +88,12 @@ pub struct UiController {
 
 impl UiController {
     /// Initializes models and empty charts on `win`.
-    pub fn new(win: &MainWindow, ipc: IpcClient, tray: TrayHandle) -> Self {
+    pub fn new(
+        win: &MainWindow,
+        ipc: IpcClient,
+        tray: TrayHandle,
+        taskbar: TaskbarWidgetHandle,
+    ) -> Self {
         let apps_model = Rc::new(VecModel::default());
         let rules_model = Rc::new(VecModel::default());
         let usage_apps_model = Rc::new(VecModel::default());
@@ -111,6 +119,10 @@ impl UiController {
         };
         win.set_start_with_windows(initial_settings.start_with_windows);
         win.set_minimize_to_tray(initial_settings.minimize_to_tray);
+        win.set_show_taskbar_speed(initial_settings.show_taskbar_speed);
+        win.set_taskbar_display_mode_index(taskbar_mode_to_index(
+            initial_settings.taskbar_display_mode,
+        ));
         win.set_retention_minute_days(SharedString::from(
             initial_settings.retention_minute_days.to_string(),
         ));
@@ -121,6 +133,7 @@ impl UiController {
         let controller = Self {
             ipc,
             tray,
+            taskbar,
             icons: IconCache::new(),
             apps_model,
             rules_model,
@@ -217,6 +230,10 @@ impl UiController {
                 win.set_speed_unit_index(unit_to_index(settings.speed_unit));
                 win.set_start_with_windows(settings.start_with_windows);
                 win.set_minimize_to_tray(settings.minimize_to_tray);
+                win.set_show_taskbar_speed(settings.show_taskbar_speed);
+                win.set_taskbar_display_mode_index(taskbar_mode_to_index(
+                    settings.taskbar_display_mode,
+                ));
                 win.set_retention_minute_days(SharedString::from(
                     settings.retention_minute_days.to_string(),
                 ));
@@ -572,6 +589,41 @@ impl UiController {
         });
     }
 
+    pub fn on_show_taskbar_speed_toggled(
+        &mut self,
+        win: &MainWindow,
+        enabled: bool,
+    ) {
+        self.settings.show_taskbar_speed = enabled;
+        win.set_show_taskbar_speed(enabled);
+        self.update_tray();
+        self.ipc.send(RequestPayload::UpdateSettings {
+            settings: self.settings.clone(),
+        });
+    }
+
+    pub fn on_taskbar_display_mode_selected(
+        &mut self,
+        win: &MainWindow,
+        idx: i32,
+    ) {
+        self.settings.taskbar_display_mode = index_to_taskbar_mode(idx);
+        win.set_taskbar_display_mode_index(idx);
+        self.update_tray();
+        self.ipc.send(RequestPayload::UpdateSettings {
+            settings: self.settings.clone(),
+        });
+    }
+
+    /// Cycles the taskbar speed display mode from the taskbar context menu.
+    pub fn toggle_taskbar_mode(&mut self, win: &MainWindow) {
+        let next_idx = match self.settings.taskbar_display_mode {
+            TaskbarDisplayMode::DownloadOnly => 1,
+            TaskbarDisplayMode::DownloadAndUpload => 0,
+        };
+        self.on_taskbar_display_mode_selected(win, next_idx);
+    }
+
     pub fn on_save_retention(&mut self, win: &MainWindow) {
         let min_days = win
             .get_retention_minute_days()
@@ -621,14 +673,15 @@ impl UiController {
     }
 
     fn update_tray(&self) {
+        let unit = self.settings.speed_unit;
+        let (down, up) = self
+            .snapshot
+            .as_ref()
+            .map_or((0, 0), |s| (s.total_down_bps, s.total_up_bps));
+
         let tooltip = if !self.connected {
             "NetMonitor (Service disconnected)".to_string()
         } else {
-            let unit = self.settings.speed_unit;
-            let (down, up) = self
-                .snapshot
-                .as_ref()
-                .map_or((0, 0), |s| (s.total_down_bps, s.total_up_bps));
             let suffix = if self.paused { " [Paused]" } else { "" };
             format!(
                 "NetMonitor{suffix}\n↓ {}  ↑ {}",
@@ -637,6 +690,15 @@ impl UiController {
             )
         };
         self.tray.update_state(tooltip, self.paused, self.connected);
+
+        self.taskbar.update(TaskbarWidgetState {
+            visible: self.settings.show_taskbar_speed,
+            mode: self.settings.taskbar_display_mode,
+            down_text: format_speed_compact(down, unit),
+            up_text: format_speed_compact(up, unit),
+            paused: self.paused,
+            connected: self.connected,
+        });
     }
 
     fn record_tick(&mut self, snapshot: Snapshot) {
@@ -1279,6 +1341,20 @@ fn index_to_unit(idx: i32) -> SpeedUnit {
     match idx {
         1 => SpeedUnit::BitsPerSec,
         _ => SpeedUnit::BytesPerSec,
+    }
+}
+
+fn taskbar_mode_to_index(mode: TaskbarDisplayMode) -> i32 {
+    match mode {
+        TaskbarDisplayMode::DownloadOnly => 0,
+        TaskbarDisplayMode::DownloadAndUpload => 1,
+    }
+}
+
+fn index_to_taskbar_mode(idx: i32) -> TaskbarDisplayMode {
+    match idx {
+        1 => TaskbarDisplayMode::DownloadAndUpload,
+        _ => TaskbarDisplayMode::DownloadOnly,
     }
 }
 

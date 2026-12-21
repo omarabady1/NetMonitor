@@ -38,6 +38,38 @@ pub fn format_speed(bytes_per_sec: u64, unit: SpeedUnit) -> String {
     }
 }
 
+/// Formats a byte rate compactly for the narrow Windows taskbar widget,
+/// matching TrafficMonitor's short format (starting at `0.0 K/s` / `0.0 Kb/s`,
+/// never showing raw `B/s`).
+pub fn format_speed_compact(bytes_per_sec: u64, unit: SpeedUnit) -> String {
+    match unit {
+        SpeedUnit::BitsPerSec => {
+            let bits = (bytes_per_sec as f64) * 8.0;
+            if bits >= 1_000_000_000.0 {
+                format!("{:.2} Gb/s", bits / 1_000_000_000.0)
+            } else if bits >= 1_000_000.0 {
+                format!("{:.1} Mb/s", bits / 1_000_000.0)
+            } else if bits >= 10_000.0 {
+                format!("{:.0} Kb/s", bits / 1_000.0)
+            } else {
+                format!("{:.1} Kb/s", bits / 1_000.0)
+            }
+        }
+        SpeedUnit::BytesPerSec => {
+            let v = bytes_per_sec as f64;
+            if v >= 1000.0 * MIB {
+                format!("{:.2} G/s", v / GIB)
+            } else if v >= 1000.0 * KIB {
+                format!("{:.1} M/s", v / MIB)
+            } else if v >= 10.0 * KIB {
+                format!("{:.0} K/s", v / KIB)
+            } else {
+                format!("{:.1} K/s", v / KIB)
+            }
+        }
+    }
+}
+
 /// Formats cumulative byte totals using base-1024 units.
 pub fn format_bytes(bytes: u64) -> String {
     engine::format::format_bytes(bytes)
@@ -163,5 +195,31 @@ mod tests {
         assert_eq!(parse_bytes_threshold("2", 1), Some(2_147_483_648));
         assert_eq!(parse_bytes_threshold("0", 0), None);
         assert_eq!(format_utc_hms(3_661_000), "01:01:01 UTC");
+    }
+
+    #[test]
+    fn formats_compact_taskbar_speeds() {
+        assert_eq!(format_speed_compact(0, SpeedUnit::BytesPerSec), "0.0 K/s");
+        assert_eq!(
+            format_speed_compact(410, SpeedUnit::BytesPerSec),
+            "0.4 K/s"
+        );
+        assert_eq!(
+            format_speed_compact(2970, SpeedUnit::BytesPerSec),
+            "2.9 K/s"
+        );
+        assert_eq!(
+            format_speed_compact(25_600, SpeedUnit::BytesPerSec),
+            "25 K/s"
+        );
+        assert_eq!(
+            format_speed_compact(3_500_000, SpeedUnit::BytesPerSec),
+            "3.3 M/s"
+        );
+        assert_eq!(format_speed_compact(0, SpeedUnit::BitsPerSec), "0.0 Kb/s");
+        assert_eq!(
+            format_speed_compact(125_000, SpeedUnit::BitsPerSec),
+            "1.0 Mb/s"
+        );
     }
 }
