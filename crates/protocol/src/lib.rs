@@ -54,6 +54,42 @@ pub enum Direction {
     Upload,
 }
 
+/// Per-application bandwidth limiting or blocking rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rule {
+    /// Canonical application identifier this rule targets.
+    pub app_key: AppKey,
+    /// Optional download speed limit in bytes per second.
+    #[serde(default)]
+    pub down_limit_bps: Option<u64>,
+    /// Optional upload speed limit in bytes per second.
+    #[serde(default)]
+    pub up_limit_bps: Option<u64>,
+    /// When `true`, all traffic for this application is dropped.
+    #[serde(default)]
+    pub blocked: bool,
+    /// Whether this rule is currently active.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Machine-wide bandwidth caps applied across all applications.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GlobalLimit {
+    /// Optional total download speed limit in bytes per second.
+    #[serde(default)]
+    pub down_limit_bps: Option<u64>,
+    /// Optional total upload speed limit in bytes per second.
+    #[serde(default)]
+    pub up_limit_bps: Option<u64>,
+}
+
 /// Per-application live speed and cumulative session statistics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppTraffic {

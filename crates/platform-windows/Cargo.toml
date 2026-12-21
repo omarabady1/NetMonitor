@@ -7,7 +7,9 @@ license.workspace = true
 [dependencies]
 protocol.workspace = true
 engine.workspace = true
+arc-swap.workspace = true
 windivert.workspace = true
+windivert-sys.workspace = true
 etherparse.workspace = true
 parking_lot.workspace = true
 crossbeam-channel.workspace = true

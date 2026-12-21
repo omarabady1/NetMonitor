@@ -1,5 +1,6 @@
-//! Windows-specific packet capture, flow tracking, and process resolution.
+//! Windows-specific packet capture, flow tracking, shaping, and process info.
 
+mod divert_handle;
 mod elevation;
 mod error;
 mod flow_listener;
@@ -7,6 +8,7 @@ mod iphelper;
 mod monitor;
 mod packet_counter;
 mod process;
+mod shaper;
 
 pub use elevation::is_elevated;
 pub use error::PlatformError;

@@ -85,7 +85,7 @@ fn lookup_pid(
     0
 }
 
-fn parse_flow_key(data: &[u8], outbound: bool) -> Option<FlowKey> {
+pub(crate) fn parse_flow_key(data: &[u8], outbound: bool) -> Option<FlowKey> {
     let parsed = SlicedPacket::from_ip(data).ok()?;
     let (src_ip, dst_ip) = match parsed.net? {
         NetSlice::Ipv4(v4) => (

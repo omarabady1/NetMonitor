@@ -13,14 +13,17 @@ engine = { path = "crates/engine" }
 platform-windows = { path = "crates/platform-windows" }
 
 anyhow = "1.0.105"
+arc-swap = "1.9.5"
 clap = { version = "4.6.10", features = ["derive"] }
 crossbeam-channel = "0.5.17"
 ctrlc = "3.5.4"
 etherparse = "0.21.1"
 parking_lot = "0.13.0"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 thiserror = "2.0.21"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 windivert = "0.6.0"
+windivert-sys = "0.10.0"
 windows = "0.101.0"

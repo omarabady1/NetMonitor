@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
 use std::slice;
+use std::time::{Duration, Instant};
 
 use engine::process::{ProcessInfo, ProcessResolver};
 use parking_lot::Mutex;
@@ -25,8 +26,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
+const CACHE_TTL: Duration = Duration::from_secs(1);
+
 struct CachedProcess {
     creation_time: u64,
+    checked_at: Instant,
     info: ProcessInfo,
 }
 
@@ -60,16 +64,31 @@ impl ProcessResolver for WindowsProcessResolver {
 
 impl WindowsProcessResolver {
     fn resolve_via_handle(&self, pid: u32) -> Option<ProcessInfo> {
+        let now = Instant::now();
+        {
+            let cache = self.cache.lock();
+            if let Some(cached) = cache.get(&pid)
+                && now.duration_since(cached.checked_at) < CACHE_TTL
+            {
+                return Some(cached.info.clone());
+            }
+        }
+
         let handle = unsafe {
             OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?
         };
         let creation_time = process_creation_time(handle);
-        if let Some(ct) = creation_time
-            && let Some(cached) = self.cache.lock().get(&pid)
-            && cached.creation_time == ct
-        {
-            let _ = unsafe { CloseHandle(handle) };
-            return Some(cached.info.clone());
+        if let Some(ct) = creation_time {
+            let mut cache = self.cache.lock();
+            if let Some(cached) = cache.get_mut(&pid)
+                && cached.creation_time == ct
+            {
+                cached.checked_at = now;
+                let info = cached.info.clone();
+                drop(cache);
+                let _ = unsafe { CloseHandle(handle) };
+                return Some(info);
+            }
         }
 
         let exe_path = query_exe_path(handle);
@@ -88,6 +107,7 @@ impl WindowsProcessResolver {
                 pid,
                 CachedProcess {
                     creation_time: ct,
+                    checked_at: now,
                     info: info.clone(),
                 },
             );

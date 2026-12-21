@@ -23,12 +23,18 @@ fn main() {
         let src = windivert_dir.join(file);
         println!("cargo:rerun-if-changed={}", src.display());
         let dst = target_dir.join(file);
-        fs::copy(&src, &dst).unwrap_or_else(|err| {
-            panic!(
-                "failed to copy {} to {}: {err}",
-                src.display(),
-                dst.display()
-            )
-        });
+        let unchanged = matches!(
+            (fs::read(&src), fs::read(&dst)),
+            (Ok(a), Ok(b)) if a == b
+        );
+        if !unchanged {
+            fs::copy(&src, &dst).unwrap_or_else(|err| {
+                panic!(
+                    "failed to copy {} to {}: {err}",
+                    src.display(),
+                    dst.display()
+                )
+            });
+        }
     }
 }
