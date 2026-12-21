@@ -1,0 +1,280 @@
+import { Button, Palette } from "std-widgets.slint";
+import { LimitDialog } from "components/limit_dialog.slint";
+import { NavRail } from "components/nav_rail.slint";
+import { AppRow, RuleRow } from "models.slint";
+import { LivePage } from "pages/live_page.slint";
+import { PlaceholderPage } from "pages/placeholders.slint";
+import { RulesPage } from "pages/rules_page.slint";
+import { SettingsPage } from "pages/settings_page.slint";
+import { Theme } from "theme.slint";
+
+export { AppRow, RuleRow }
+
+export component MainWindow inherits Window {
+    title: "NetMonitor";
+    icon: @image-url("../assets/128x128.png");
+    preferred-width: 1140px;
+    preferred-height: 740px;
+    min-width: 880px;
+    min-height: 580px;
+    background: Theme.bg-canvas;
+
+    // Navigation & global status
+    in-out property <int> active-tab: 0;
+    in-out property <bool> connected: false;
+    in-out property <bool> paused: false;
+    in-out property <bool> shaping-active: false;
+    in-out property <int> rules-count: 0;
+    in-out property <string> service-version: "—";
+    in-out property <string> error-message: "";
+
+    // Theme control: 0 = System, 1 = Dark, 2 = Light
+    in-out property <int> theme-index: 0;
+    in-out property <int> speed-unit-index: 0;
+    out property <bool> is-dark-mode: Palette.color-scheme == ColorScheme.dark;
+
+    public function apply-theme-preference(idx: int) {
+        root.theme-index = idx;
+        if idx == 1 {
+            Palette.color-scheme = ColorScheme.dark;
+        } else if idx == 2 {
+            Palette.color-scheme = ColorScheme.light;
+        } else {
+            Palette.color-scheme = ColorScheme.unknown;
+        }
+    }
+
+    // Live page state
+    in-out property <string> total-down-text: "0 B/s";
+    in-out property <string> total-up-text: "0 B/s";
+    in-out property <image> total-chart;
+    in-out property <string> chart-max-label: "10 KB/s";
+    in-out property <string> chart-mid-label: "5 KB/s";
+    in-out property <[AppRow]> apps;
+    in-out property <string> search-query: "";
+    in-out property <bool> active-only: false;
+    in-out property <int> sort-col: 1;
+    in-out property <bool> sort-desc: true;
+
+    // Inspector state
+    in-out property <bool> has-selected: false;
+    in-out property <string> selected-name: "";
+    in-out property <string> selected-path: "";
+    in-out property <string> selected-pids: "-";
+    in-out property <image> selected-icon;
+    in-out property <image> selected-chart;
+    in-out property <string> selected-chart-max: "10 KB/s";
+
+    // Rules page state
+    in-out property <string> global-down-value: "";
+    in-out property <int> global-down-unit: 1;
+    in-out property <string> global-up-value: "";
+    in-out property <int> global-up-unit: 1;
+    in-out property <[RuleRow]> rules;
+
+    // Limit dialog state
+    in-out property <bool> dialog-open: false;
+    in-out property <string> dialog-app-key: "";
+    in-out property <string> dialog-display-name: "";
+    in-out property <string> dialog-exe-path: "";
+    in-out property <image> dialog-icon;
+    in-out property <bool> dialog-has-existing: false;
+    in-out property <string> dialog-down-value: "";
+    in-out property <int> dialog-down-unit: 0;
+    in-out property <string> dialog-up-value: "";
+    in-out property <int> dialog-up-unit: 0;
+    in-out property <bool> dialog-rule-enabled: true;
+    in-out property <bool> dialog-rule-blocked: false;
+
+    // Callbacks handled in Rust
+    callback search-changed(string);
+    callback active-only-toggled(bool);
+    callback pause-toggled(bool);
+    callback sort-clicked(int);
+    callback row-clicked(string);
+    callback close-inspector();
+    callback block-clicked(string);
+    callback open-limit-dialog(string);
+    callback save-limit-dialog();
+    callback remove-limit-dialog();
+    callback save-global-limit();
+    callback clear-global-limit();
+    callback toggle-rule-enabled(string, bool);
+    callback delete-rule(string);
+    callback theme-selected(int);
+    callback speed-unit-selected(int);
+    callback dismiss-error();
+
+    HorizontalLayout {
+        spacing: 0px;
+
+        NavRail {
+            active-tab: root.active-tab;
+            connected: root.connected;
+            paused: root.paused;
+            shaping-active: root.shaping-active;
+            rules-count: root.rules-count;
+            select-tab(idx) => { root.active-tab = idx; }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding: 18px;
+            spacing: 12px;
+
+            // Disconnected service banner
+            if !root.connected : Rectangle {
+                border-radius: 8px;
+                background: Theme.accent-warn-bg;
+                border-width: 1px;
+                border-color: Theme.accent-warn;
+
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    Text {
+                        text: "NetMonitor background service is not running. Start it in an Administrator terminal with `netmonitor-service install` — this window reconnects automatically.";
+                        font-size: 12px;
+                        color: Theme.text-primary;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+
+            // Error banner
+            if root.error-message != "" : Rectangle {
+                border-radius: 8px;
+                background: Theme.accent-danger-bg;
+                border-width: 1px;
+                border-color: Theme.accent-danger;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    Text {
+                        text: root.error-message;
+                        font-size: 12px;
+                        color: Theme.accent-danger;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+
+                    Button {
+                        text: "Dismiss";
+                        clicked => { root.dismiss-error(); }
+                    }
+                }
+            }
+
+            // Page header
+            Text {
+                text: root.active-tab == 0 ? "Live traffic"
+                    : root.active-tab == 1 ? "Rules & global limits"
+                    : root.active-tab == 2 ? "Usage history"
+                    : root.active-tab == 3 ? "Alerts"
+                    : "Settings";
+                font-size: 20px;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+
+            if root.active-tab == 0 : LivePage {
+                vertical-stretch: 1;
+                connected: root.connected;
+                total-down-text: root.total-down-text;
+                total-up-text: root.total-up-text;
+                total-chart: root.total-chart;
+                chart-max-label: root.chart-max-label;
+                chart-mid-label: root.chart-mid-label;
+                apps: root.apps;
+                search-query <=> root.search-query;
+                active-only <=> root.active-only;
+                paused: root.paused;
+                sort-col: root.sort-col;
+                sort-desc: root.sort-desc;
+                has-selected: root.has-selected;
+                selected-name: root.selected-name;
+                selected-path: root.selected-path;
+                selected-pids: root.selected-pids;
+                selected-icon: root.selected-icon;
+                selected-chart: root.selected-chart;
+                selected-chart-max: root.selected-chart-max;
+
+                search-changed(v) => { root.search-changed(v); }
+                active-only-toggled(v) => { root.active-only-toggled(v); }
+                pause-toggled(v) => { root.pause-toggled(v); }
+                sort-clicked(c) => { root.sort-clicked(c); }
+                row-clicked(k) => { root.row-clicked(k); }
+                close-inspector => { root.close-inspector(); }
+                block-clicked(k) => { root.block-clicked(k); }
+                limit-clicked(k) => { root.open-limit-dialog(k); }
+            }
+
+            if root.active-tab == 1 : RulesPage {
+                vertical-stretch: 1;
+                connected: root.connected;
+                global-down-value <=> root.global-down-value;
+                global-down-unit <=> root.global-down-unit;
+                global-up-value <=> root.global-up-value;
+                global-up-unit <=> root.global-up-unit;
+                rules: root.rules;
+
+                save-global => { root.save-global-limit(); }
+                clear-global => { root.clear-global-limit(); }
+                toggle-rule-enabled(k, en) => { root.toggle-rule-enabled(k, en); }
+                edit-rule(k) => { root.open-limit-dialog(k); }
+                delete-rule(k) => { root.delete-rule(k); }
+            }
+
+            if root.active-tab == 2 : PlaceholderPage {
+                vertical-stretch: 1;
+                title: "Historical usage analytics";
+                description: "Per-minute traffic is already being saved to SQLite. Hourly and daily rollups, date-range charts, and top-consumer summaries arrive in Phase 5.";
+            }
+
+            if root.active-tab == 3 : PlaceholderPage {
+                vertical-stretch: 1;
+                title: "Data usage alerts";
+                description: "Configure per-application or machine-wide daily, weekly, and monthly thresholds with native Windows notifications in Phase 5.";
+            }
+
+            if root.active-tab == 4 : SettingsPage {
+                vertical-stretch: 1;
+                connected: root.connected;
+                shaping-active: root.shaping-active;
+                service-version: root.service-version;
+                theme-index <=> root.theme-index;
+                speed-unit-index <=> root.speed-unit-index;
+
+                theme-selected(idx) => { root.theme-selected(idx); }
+                speed-unit-selected(idx) => { root.speed-unit-selected(idx); }
+            }
+        }
+    }
+
+    if root.dialog-open : LimitDialog {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        app-key: root.dialog-app-key;
+        display-name: root.dialog-display-name;
+        exe-path: root.dialog-exe-path;
+        icon: root.dialog-icon;
+        has-existing: root.dialog-has-existing;
+        down-value <=> root.dialog-down-value;
+        down-unit <=> root.dialog-down-unit;
+        up-value <=> root.dialog-up-value;
+        up-unit <=> root.dialog-up-unit;
+        rule-enabled <=> root.dialog-rule-enabled;
+        rule-blocked <=> root.dialog-rule-blocked;
+
+        save => { root.save-limit-dialog(); }
+        remove => { root.remove-limit-dialog(); }
+        close => { root.dialog-open = false; }
+    }
+}

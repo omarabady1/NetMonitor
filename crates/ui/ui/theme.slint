@@ -1,0 +1,28 @@
+import { Palette } from "std-widgets.slint";
+
+export global Theme {
+    in-out property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
+
+    out property <color> bg-canvas: is-dark ? #1c1f24 : #f3f5f8;
+    out property <color> bg-rail: is-dark ? #16191e : #e9edf2;
+    out property <color> bg-card: is-dark ? #23272e : #ffffff;
+    out property <color> bg-card-hover: is-dark ? #2a2f38 : #f6f8fb;
+    out property <color> bg-card-selected: is-dark ? #2d3542 : #e8f3f2;
+    out property <color> bg-well: is-dark ? #171a1f : #eef1f5;
+
+    out property <color> border: is-dark ? #323741 : #dce1e8;
+    out property <color> border-subtle: is-dark ? #2a2f37 : #e6eaf0;
+
+    out property <color> text-primary: is-dark ? #f1f5f9 : #0f172a;
+    out property <color> text-secondary: is-dark ? #9aa5b4 : #475569;
+    out property <color> text-muted: is-dark ? #647082 : #8b96a6;
+
+    out property <color> accent-down: is-dark ? #2dd4bf : #0d9488;
+    out property <color> accent-down-bg: is-dark ? #153533 : #e0f5f2;
+    out property <color> accent-up: is-dark ? #818cf8 : #4f46e5;
+    out property <color> accent-up-bg: is-dark ? #232544 : #eaecfd;
+    out property <color> accent-danger: is-dark ? #f87171 : #dc2626;
+    out property <color> accent-danger-bg: is-dark ? #3b2024 : #fee2e2;
+    out property <color> accent-warn: is-dark ? #fbbf24 : #b45309;
+    out property <color> accent-warn-bg: is-dark ? #362c18 : #fef3c7;
+}

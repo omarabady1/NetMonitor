@@ -1,0 +1,614 @@
+import { Button, CheckBox, LineEdit, ListView, Switch } from "std-widgets.slint";
+import { AppRow } from "../models.slint";
+import { Theme } from "../theme.slint";
+
+component SortColHeader inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> desc: true;
+    in property <TextHorizontalAlignment> align: left;
+    callback clicked();
+
+    height: 30px;
+    background: touch.has-hover ? Theme.bg-card-hover : transparent;
+    border-radius: 4px;
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        x: 6px;
+        width: parent.width - 12px;
+        height: parent.height;
+        text: root.active
+            ? (root.desc ? root.label + " ▼" : root.label + " ▲")
+            : root.label;
+        font-size: 11px;
+        font-weight: root.active ? 600 : 500;
+        color: root.active ? Theme.text-primary : Theme.text-secondary;
+        horizontal-alignment: root.align;
+        vertical-alignment: center;
+    }
+}
+
+export component LivePage inherits VerticalLayout {
+    in property <bool> connected: false;
+    in property <string> total-down-text: "0 B/s";
+    in property <string> total-up-text: "0 B/s";
+    in property <image> total-chart;
+    in property <string> chart-max-label: "10 KB/s";
+    in property <string> chart-mid-label: "5 KB/s";
+    in property <[AppRow]> apps;
+    in-out property <string> search-query;
+    in-out property <bool> active-only;
+    in property <bool> paused;
+    in property <int> sort-col: 1;
+    in property <bool> sort-desc: true;
+
+    // Selected app inspector
+    in property <bool> has-selected: false;
+    in property <string> selected-name;
+    in property <string> selected-path;
+    in property <string> selected-pids;
+    in property <image> selected-icon;
+    in property <image> selected-chart;
+    in property <string> selected-chart-max;
+
+    callback search-changed(string);
+    callback active-only-toggled(bool);
+    callback pause-toggled(bool);
+    callback sort-clicked(int);
+    callback row-clicked(string);
+    callback close-inspector();
+    callback block-clicked(string);
+    callback limit-clicked(string);
+
+    spacing: 14px;
+
+    // Telemetry hero card
+    Rectangle {
+        border-radius: 8px;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 32px;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                y: 4px;
+                                border-radius: 4px;
+                                background: Theme.accent-down;
+                            }
+                            Text {
+                                text: "Download";
+                                font-size: 12px;
+                                color: Theme.text-secondary;
+                            }
+                        }
+                        Text {
+                            text: root.total-down-text;
+                            font-size: 24px;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                y: 4px;
+                                border-radius: 4px;
+                                background: Theme.accent-up;
+                            }
+                            Text {
+                                text: "Upload";
+                                font-size: 12px;
+                                color: Theme.text-secondary;
+                            }
+                        }
+                        Text {
+                            text: root.total-up-text;
+                            font-size: 24px;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Last 5 minutes";
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                    vertical-alignment: bottom;
+                }
+            }
+
+            // Chart container
+            Rectangle {
+                height: 150px;
+                border-radius: 6px;
+                background: Theme.bg-well;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                HorizontalLayout {
+                    padding: 6px;
+                    spacing: 8px;
+
+                    // Crisp native Y-axis labels
+                    VerticalLayout {
+                        width: 66px;
+                        alignment: space-between;
+                        padding-top: 2px;
+                        padding-bottom: 2px;
+
+                        Text {
+                            text: root.chart-max-label;
+                            font-size: 10px;
+                            color: Theme.text-muted;
+                            horizontal-alignment: right;
+                        }
+                        Text {
+                            text: root.chart-mid-label;
+                            font-size: 10px;
+                            color: Theme.text-muted;
+                            horizontal-alignment: right;
+                        }
+                        Text {
+                            text: "0";
+                            font-size: 10px;
+                            color: Theme.text-muted;
+                            horizontal-alignment: right;
+                        }
+                    }
+
+                    Image {
+                        horizontal-stretch: 1;
+                        source: root.total-chart;
+                        image-fit: fill;
+                    }
+                }
+            }
+        }
+    }
+
+    // Application table card
+    Rectangle {
+        vertical-stretch: 1;
+        border-radius: 8px;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            // Toolbar
+            HorizontalLayout {
+                padding: 12px;
+                spacing: 12px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+
+                    LineEdit {
+                        width: 240px;
+                        placeholder-text: "Search applications...";
+                        text <=> root.search-query;
+                        edited(val) => { root.search-changed(val); }
+                    }
+
+                    CheckBox {
+                        text: "Active only";
+                        checked <=> root.active-only;
+                        toggled => { root.active-only-toggled(root.active-only); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    Text {
+                        text: "Pause all limits";
+                        font-size: 12px;
+                        color: root.paused
+                            ? Theme.accent-warn
+                            : Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+
+                    Switch {
+                        enabled: root.connected;
+                        checked: root.paused;
+                        toggled => { root.pause-toggled(!root.paused); }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+
+            // Table header row
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 16px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 8px;
+
+                SortColHeader {
+                    horizontal-stretch: 3;
+                    label: "Application";
+                    active: root.sort-col == 0;
+                    desc: root.sort-desc;
+                    clicked => { root.sort-clicked(0); }
+                }
+                SortColHeader {
+                    width: 96px;
+                    label: "Download";
+                    align: right;
+                    active: root.sort-col == 1;
+                    desc: root.sort-desc;
+                    clicked => { root.sort-clicked(1); }
+                }
+                SortColHeader {
+                    width: 96px;
+                    label: "Upload";
+                    align: right;
+                    active: root.sort-col == 2;
+                    desc: root.sort-desc;
+                    clicked => { root.sort-clicked(2); }
+                }
+                SortColHeader {
+                    width: 88px;
+                    label: "Sess down";
+                    align: right;
+                    active: root.sort-col == 3;
+                    desc: root.sort-desc;
+                    clicked => { root.sort-clicked(3); }
+                }
+                SortColHeader {
+                    width: 84px;
+                    label: "Sess up";
+                    align: right;
+                    active: root.sort-col == 4;
+                    desc: root.sort-desc;
+                    clicked => { root.sort-clicked(4); }
+                }
+                Rectangle {
+                    width: 118px;
+                    height: 30px;
+                    Text {
+                        x: 6px;
+                        height: parent.height;
+                        text: "Rule";
+                        font-size: 11px;
+                        font-weight: 500;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    width: 136px;
+                    height: 30px;
+                    Text {
+                        width: parent.width - 4px;
+                        height: parent.height;
+                        text: "Actions";
+                        font-size: 11px;
+                        font-weight: 500;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+
+            // Virtualized ListView of apps
+            if root.apps.length == 0 : Rectangle {
+                vertical-stretch: 1;
+                Text {
+                    text: root.connected
+                        ? "No network activity observed yet."
+                        : "Waiting for NetMonitor service...";
+                    font-size: 13px;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.apps.length > 0 : ListView {
+                vertical-stretch: 1;
+
+                for app in root.apps : Rectangle {
+                    height: 44px;
+                    background: app.is-selected
+                        ? Theme.bg-card-selected
+                        : (row-touch.has-hover ? Theme.bg-card-hover : transparent);
+
+                    row-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.row-clicked(app.app-key); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 16px;
+                        spacing: 8px;
+                        alignment: stretch;
+
+                        // App icon + name
+                        HorizontalLayout {
+                            horizontal-stretch: 3;
+                            spacing: 10px;
+                            alignment: start;
+
+                            Image {
+                                source: app.icon;
+                                width: 22px;
+                                height: 22px;
+                                y: 11px;
+                            }
+
+                            Text {
+                                text: app.display-name;
+                                font-size: 13px;
+                                font-weight: 500;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        Text {
+                            width: 96px;
+                            text: app.down-text;
+                            font-size: 12px;
+                            font-weight: app.down-active ? 600 : 400;
+                            color: app.down-active
+                                ? Theme.accent-down
+                                : Theme.text-muted;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            width: 96px;
+                            text: app.up-text;
+                            font-size: 12px;
+                            font-weight: app.up-active ? 600 : 400;
+                            color: app.up-active
+                                ? Theme.accent-up
+                                : Theme.text-muted;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            width: 88px;
+                            text: app.session-down-text;
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            width: 84px;
+                            text: app.session-up-text;
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+
+                        // Rule badge
+                        Rectangle {
+                            width: 118px;
+                            if app.has-rule : Rectangle {
+                                x: 4px;
+                                y: 11px;
+                                width: 110px;
+                                height: 22px;
+                                border-radius: 5px;
+                                background: app.is-disabled
+                                    ? Theme.bg-well
+                                    : (app.is-blocked
+                                        ? Theme.accent-danger-bg
+                                        : Theme.accent-down-bg);
+
+                                Text {
+                                    x: 6px;
+                                    width: parent.width - 12px;
+                                    height: parent.height;
+                                    text: app.rule-text;
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                    color: app.is-disabled
+                                        ? Theme.text-muted
+                                        : (app.is-blocked
+                                            ? Theme.accent-danger
+                                            : Theme.accent-down);
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            if !app.has-rule : Text {
+                                x: 8px;
+                                height: parent.height;
+                                text: "—";
+                                font-size: 12px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // Action buttons
+                        HorizontalLayout {
+                            width: 136px;
+                            spacing: 6px;
+                            alignment: end;
+                            padding-top: 7px;
+                            padding-bottom: 7px;
+
+                            Button {
+                                text: app.is-blocked ? "Unblock" : "Block";
+                                enabled: root.connected;
+                                clicked => { root.block-clicked(app.app-key); }
+                            }
+
+                            Button {
+                                text: "Limit";
+                                enabled: root.connected;
+                                clicked => { root.limit-clicked(app.app-key); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: parent.width;
+                        height: 1px;
+                        background: Theme.border-subtle;
+                    }
+                }
+            }
+        }
+    }
+
+    // Anchored per-app inspector (shown when a row is clicked)
+    if root.has-selected : Rectangle {
+        height: 158px;
+        border-radius: 8px;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+
+                    Image {
+                        source: root.selected-icon;
+                        width: 20px;
+                        height: 20px;
+                        y: 2px;
+                    }
+
+                    Text {
+                        text: root.selected-name;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: root.selected-path;
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+
+                    Text {
+                        text: "PIDs: " + root.selected-pids;
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+
+                    Button {
+                        text: "Close";
+                        clicked => { root.close-inspector(); }
+                    }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 6px;
+                background: Theme.bg-well;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                HorizontalLayout {
+                    padding: 5px;
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        width: 62px;
+                        alignment: space-between;
+                        Text {
+                            text: root.selected-chart-max;
+                            font-size: 10px;
+                            color: Theme.text-muted;
+                            horizontal-alignment: right;
+                        }
+                        Text {
+                            text: "0";
+                            font-size: 10px;
+                            color: Theme.text-muted;
+                            horizontal-alignment: right;
+                        }
+                    }
+
+                    Image {
+                        horizontal-stretch: 1;
+                        source: root.selected-chart;
+                        image-fit: fill;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,216 @@
+import { Theme } from "../theme.slint";
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <int> badge: 0;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 6px;
+    background: active
+        ? Theme.bg-card
+        : (touch.has-hover ? Theme.bg-card-hover : transparent);
+
+    animate background { duration: 110ms; }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    if active : Rectangle {
+        x: 3px;
+        y: 9px;
+        width: 3px;
+        height: 18px;
+        border-radius: 2px;
+        background: Theme.accent-down;
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 8px;
+        alignment: space-between;
+
+        Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 400;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+
+        if root.badge > 0 : Rectangle {
+            width: 24px;
+            height: 20px;
+            y: 8px;
+            border-radius: 10px;
+            background: Theme.accent-down-bg;
+
+            Text {
+                text: root.badge;
+                font-size: 11px;
+                font-weight: 600;
+                color: Theme.accent-down;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component NavRail inherits Rectangle {
+    in property <int> active-tab: 0;
+    in property <bool> connected: false;
+    in property <bool> paused: false;
+    in property <bool> shaping-active: false;
+    in property <int> rules-count: 0;
+    callback select-tab(int);
+
+    width: 204px;
+    background: Theme.bg-rail;
+
+    // Right 1px divider
+    Rectangle {
+        x: parent.width - 1px;
+        y: 0;
+        width: 1px;
+        height: parent.height;
+        background: Theme.border-subtle;
+    }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+
+        // Brand header
+        HorizontalLayout {
+            padding-left: 6px;
+            padding-top: 4px;
+            padding-bottom: 14px;
+            spacing: 10px;
+            alignment: start;
+
+            Image {
+                source: @image-url("../../assets/128x128.png");
+                width: 28px;
+                height: 28px;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: "NetMonitor";
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                }
+
+                HorizontalLayout {
+                    spacing: 5px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        y: 4px;
+                        border-radius: 4px;
+                        background: root.connected
+                            ? Theme.accent-down
+                            : Theme.accent-danger;
+                    }
+
+                    Text {
+                        text: root.connected ? "Connected" : "Disconnected";
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                    }
+                }
+            }
+        }
+
+        NavItem {
+            label: "Live";
+            active: root.active-tab == 0;
+            clicked => { root.select-tab(0); }
+        }
+        NavItem {
+            label: "Rules";
+            active: root.active-tab == 1;
+            badge: root.rules-count;
+            clicked => { root.select-tab(1); }
+        }
+        NavItem {
+            label: "Usage";
+            active: root.active-tab == 2;
+            clicked => { root.select-tab(2); }
+        }
+        NavItem {
+            label: "Alerts";
+            active: root.active-tab == 3;
+            clicked => { root.select-tab(3); }
+        }
+        NavItem {
+            label: "Settings";
+            active: root.active-tab == 4;
+            clicked => { root.select-tab(4); }
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        // Shaper status pill at bottom
+        Rectangle {
+            border-radius: 8px;
+            background: Theme.bg-card;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            VerticalLayout {
+                padding: 11px;
+                spacing: 3px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        y: 4px;
+                        border-radius: 4px;
+                        background: root.paused
+                            ? Theme.accent-warn
+                            : (root.shaping-active
+                                ? Theme.accent-down
+                                : Theme.text-muted);
+                    }
+
+                    Text {
+                        text: root.paused
+                            ? "Limits paused"
+                            : (root.shaping-active
+                                ? "Shaper active"
+                                : "Shaper idle");
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                }
+
+                Text {
+                    text: root.paused
+                        ? "All limits bypassed"
+                        : (root.shaping-active
+                            ? "Enforcing active rules"
+                            : "Zero packet overhead");
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                }
+            }
+        }
+    }
+}

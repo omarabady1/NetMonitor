@@ -1,0 +1,289 @@
+import { Button, ComboBox, LineEdit, ListView, Switch } from "std-widgets.slint";
+import { RuleRow } from "../models.slint";
+import { Theme } from "../theme.slint";
+
+export component RulesPage inherits VerticalLayout {
+    in property <bool> connected: false;
+    in-out property <string> global-down-value;
+    in-out property <int> global-down-unit;
+    in-out property <string> global-up-value;
+    in-out property <int> global-up-unit;
+    in property <[RuleRow]> rules;
+
+    callback save-global();
+    callback clear-global();
+    callback toggle-rule-enabled(string, bool);
+    callback edit-rule(string);
+    callback delete-rule(string);
+
+    spacing: 14px;
+
+    // Global speed limit card
+    Rectangle {
+        border-radius: 8px;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "Global speed limit";
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                }
+                Text {
+                    text: "Cap total machine download and upload bandwidth across all applications";
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 16px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+                    Text {
+                        text: "Total download limit";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Unlimited";
+                            text <=> root.global-down-value;
+                        }
+                        ComboBox {
+                            width: 96px;
+                            model: ["KB/s", "MB/s"];
+                            current-index <=> root.global-down-unit;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+                    Text {
+                        text: "Total upload limit";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Unlimited";
+                            text <=> root.global-up-value;
+                        }
+                        ComboBox {
+                            width: 96px;
+                            model: ["KB/s", "MB/s"];
+                            current-index <=> root.global-up-unit;
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                Button {
+                    text: "Clear global limit";
+                    enabled: root.connected;
+                    clicked => { root.clear-global(); }
+                }
+
+                Button {
+                    text: "Save global limit";
+                    primary: true;
+                    enabled: root.connected;
+                    clicked => { root.save-global(); }
+                }
+            }
+        }
+    }
+
+    // Saved per-app rules card
+    Rectangle {
+        vertical-stretch: 1;
+        border-radius: 8px;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            HorizontalLayout {
+                padding: 14px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Saved application rules";
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: "Stored by executable path in SQLite and applied automatically on startup";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+
+            if root.rules.length == 0 : Rectangle {
+                vertical-stretch: 1;
+                Text {
+                    text: "No saved rules yet. Click Limit or Block on any app from the Live view.";
+                    font-size: 13px;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.rules.length > 0 : ListView {
+                vertical-stretch: 1;
+
+                for rule in root.rules : Rectangle {
+                    height: 54px;
+                    background: touch.has-hover ? Theme.bg-card-hover : transparent;
+
+                    touch := TouchArea {}
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 12px;
+
+                        Image {
+                            source: rule.icon;
+                            width: 24px;
+                            height: 24px;
+                            y: 15px;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 3;
+                            alignment: center;
+                            spacing: 2px;
+
+                            Text {
+                                text: rule.display-name;
+                                font-size: 13px;
+                                font-weight: 500;
+                                color: Theme.text-primary;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: rule.app-key;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                overflow: elide;
+                            }
+                        }
+
+                        // Running / Offline pill
+                        Rectangle {
+                            width: 72px;
+                            Rectangle {
+                                y: 16px;
+                                width: 68px;
+                                height: 22px;
+                                border-radius: 5px;
+                                background: rule.is-running
+                                    ? Theme.accent-down-bg
+                                    : Theme.bg-well;
+                                Text {
+                                    text: rule.is-running ? "Running" : "Offline";
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                    color: rule.is-running
+                                        ? Theme.accent-down
+                                        : Theme.text-muted;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Text {
+                            width: 92px;
+                            text: rule.is-blocked ? "Blocked" : rule.down-limit-text;
+                            font-size: 12px;
+                            font-weight: rule.is-blocked ? 600 : 400;
+                            color: rule.is-blocked
+                                ? Theme.accent-danger
+                                : Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            width: 92px;
+                            text: rule.is-blocked ? "Blocked" : rule.up-limit-text;
+                            font-size: 12px;
+                            font-weight: rule.is-blocked ? 600 : 400;
+                            color: rule.is-blocked
+                                ? Theme.accent-danger
+                                : Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+
+                        Switch {
+                            enabled: root.connected;
+                            checked: rule.enabled;
+                            toggled => {
+                                root.toggle-rule-enabled(rule.app-key, !rule.enabled);
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            padding-top: 11px;
+                            padding-bottom: 11px;
+
+                            Button {
+                                text: "Edit";
+                                enabled: root.connected;
+                                clicked => { root.edit-rule(rule.app-key); }
+                            }
+
+                            Button {
+                                text: "Delete";
+                                enabled: root.connected;
+                                clicked => { root.delete-rule(rule.app-key); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: parent.width;
+                        height: 1px;
+                        background: Theme.border-subtle;
+                    }
+                }
+            }
+        }
+    }
+}

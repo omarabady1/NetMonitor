@@ -1,0 +1,272 @@
+import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+
+export component LimitDialog inherits Rectangle {
+    in property <string> app-key;
+    in property <string> display-name;
+    in property <string> exe-path;
+    in property <image> icon;
+    in property <bool> has-existing;
+    in-out property <string> down-value;
+    in-out property <int> down-unit;
+    in-out property <string> up-value;
+    in-out property <int> up-unit;
+    in-out property <bool> rule-enabled;
+    in-out property <bool> rule-blocked;
+
+    callback save();
+    callback remove();
+    callback close();
+
+    background: #00000080;
+
+    // Backdrop click catcher
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    Rectangle {
+        width: 440px;
+        height: content.preferred-height;
+        border-radius: 10px;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 28px;
+        drop-shadow-color: #00000060;
+        drop-shadow-offset-y: 8px;
+
+        // Absorb clicks inside modal
+        TouchArea {}
+
+        content := VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+
+            // Header
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+
+                Image {
+                    source: root.icon;
+                    width: 32px;
+                    height: 32px;
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+
+                    Text {
+                        text: root.display-name;
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.exe-path != "" ? root.exe-path : root.app-key;
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // Download limit
+            VerticalLayout {
+                spacing: 6px;
+
+                Text {
+                    text: "Download limit";
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: Theme.text-secondary;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "Unlimited";
+                        enabled: !root.rule-blocked;
+                        text <=> root.down-value;
+                    }
+
+                    ComboBox {
+                        width: 96px;
+                        enabled: !root.rule-blocked;
+                        model: ["KB/s", "MB/s"];
+                        current-index <=> root.down-unit;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    Button {
+                        text: "256 KB/s";
+                        enabled: !root.rule-blocked;
+                        clicked => {
+                            root.down-value = "256";
+                            root.down-unit = 0;
+                        }
+                    }
+                    Button {
+                        text: "1 MB/s";
+                        enabled: !root.rule-blocked;
+                        clicked => {
+                            root.down-value = "1";
+                            root.down-unit = 1;
+                        }
+                    }
+                    Button {
+                        text: "5 MB/s";
+                        enabled: !root.rule-blocked;
+                        clicked => {
+                            root.down-value = "5";
+                            root.down-unit = 1;
+                        }
+                    }
+                    Button {
+                        text: "Unlimited";
+                        enabled: !root.rule-blocked;
+                        clicked => {
+                            root.down-value = "";
+                            root.down-unit = 0;
+                        }
+                    }
+                }
+            }
+
+            // Upload limit
+            VerticalLayout {
+                spacing: 6px;
+
+                Text {
+                    text: "Upload limit";
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: Theme.text-secondary;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "Unlimited";
+                        enabled: !root.rule-blocked;
+                        text <=> root.up-value;
+                    }
+
+                    ComboBox {
+                        width: 96px;
+                        enabled: !root.rule-blocked;
+                        model: ["KB/s", "MB/s"];
+                        current-index <=> root.up-unit;
+                    }
+                }
+            }
+
+            // Switches card
+            Rectangle {
+                border-radius: 8px;
+                background: Theme.bg-well;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            spacing: 1px;
+                            Text {
+                                text: "Rule enabled";
+                                font-size: 13px;
+                                font-weight: 500;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: "Turn off temporarily without deleting";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                            }
+                        }
+
+                        Switch {
+                            checked <=> root.rule-enabled;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border-subtle;
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            spacing: 1px;
+                            Text {
+                                text: "Block internet access";
+                                font-size: 13px;
+                                font-weight: 500;
+                                color: Theme.accent-danger;
+                            }
+                            Text {
+                                text: "Drop all inbound and outbound traffic";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                            }
+                        }
+
+                        Switch {
+                            checked <=> root.rule-blocked;
+                        }
+                    }
+                }
+            }
+
+            // Footer buttons
+            HorizontalLayout {
+                padding-top: 4px;
+                spacing: 8px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    alignment: start;
+                    if root.has-existing : Button {
+                        text: "Remove rule";
+                        clicked => { root.remove(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    Button {
+                        text: "Cancel";
+                        clicked => { root.close(); }
+                    }
+
+                    Button {
+                        text: "Save rule";
+                        primary: true;
+                        clicked => { root.save(); }
+                    }
+                }
+            }
+        }
+    }
+}

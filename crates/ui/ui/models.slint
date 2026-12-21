@@ -1,0 +1,30 @@
+export struct AppRow {
+    app-key: string,
+    display-name: string,
+    exe-path: string,
+    icon: image,
+    down-text: string,
+    up-text: string,
+    down-active: bool,
+    up-active: bool,
+    session-down-text: string,
+    session-up-text: string,
+    rule-text: string,
+    has-rule: bool,
+    is-blocked: bool,
+    is-disabled: bool,
+    is-selected: bool,
+    pids-text: string,
+}
+
+export struct RuleRow {
+    app-key: string,
+    display-name: string,
+    exe-path: string,
+    icon: image,
+    is-running: bool,
+    down-limit-text: string,
+    up-limit-text: string,
+    is-blocked: bool,
+    enabled: bool,
+}
