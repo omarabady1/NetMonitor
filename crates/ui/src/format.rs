@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use protocol::{AppKey, SpeedUnit};
+use protocol::{AlertPeriod, AppKey, SpeedUnit};
 
 const KIB: f64 = 1024.0;
 const MIB: f64 = KIB * 1024.0;
@@ -73,6 +73,39 @@ pub fn parse_limit_input(raw: &str, unit_index: i32) -> Option<u64> {
     Some((val * factor).round() as u64)
 }
 
+/// Parses a numeric string and unit index (`0 = MB`, `1 = GB`) into bytes.
+/// Empty or non-positive values return `None`.
+pub fn parse_bytes_threshold(raw: &str, unit_index: i32) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val: f64 = trimmed.parse().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let factor = if unit_index == 1 { GIB } else { MIB };
+    Some((val * factor).round() as u64)
+}
+
+/// Human-readable label for an [`AlertPeriod`].
+pub fn format_alert_period(period: AlertPeriod) -> &'static str {
+    match period {
+        AlertPeriod::Daily => "Daily",
+        AlertPeriod::Weekly => "Weekly",
+        AlertPeriod::Monthly => "Monthly",
+    }
+}
+
+/// Formats a Unix millisecond timestamp as `HH:MM:SS UTC`.
+pub fn format_utc_hms(ts_ms: u64) -> String {
+    let secs_in_day = (ts_ms / 1_000) % 86_400;
+    let h = secs_in_day / 3_600;
+    let m = (secs_in_day % 3_600) / 60;
+    let s = secs_in_day % 60;
+    format!("{h:02}:{m:02}:{s:02} UTC")
+}
+
 /// Derives a readable fallback application name from a canonical [`AppKey`].
 pub fn display_name_from_key(app_key: &str) -> String {
     if app_key == AppKey::SYSTEM {
@@ -122,5 +155,13 @@ mod tests {
         assert_eq!(parse_limit_input("", 0), None);
         assert_eq!(split_limit_for_input(Some(1_048_576)), ("1".into(), 1));
         assert_eq!(split_limit_for_input(Some(512_000)), ("500".into(), 0));
+    }
+
+    #[test]
+    fn parses_byte_thresholds_and_formats_time() {
+        assert_eq!(parse_bytes_threshold("500", 0), Some(524_288_000));
+        assert_eq!(parse_bytes_threshold("2", 1), Some(2_147_483_648));
+        assert_eq!(parse_bytes_threshold("0", 0), None);
+        assert_eq!(format_utc_hms(3_661_000), "01:01:01 UTC");
     }
 }

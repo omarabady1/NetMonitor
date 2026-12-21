@@ -5,9 +5,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    ClientMessage, GlobalLimit, MAX_IPC_FRAME_LEN, PIPE_NAME, PROTOCOL_VERSION,
-    RequestPayload, ResponseData, Rule, ServerEvent, ServerMessage,
-    ServiceStatus, Settings, Snapshot,
+    AlertFiredEvent, AlertRule, ClientMessage, GlobalLimit, MAX_IPC_FRAME_LEN,
+    PIPE_NAME, PROTOCOL_VERSION, RequestPayload, ResponseData, Rule,
+    ServerEvent, ServerMessage, ServiceStatus, Settings, Snapshot, UsageReport,
 };
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
@@ -32,6 +32,14 @@ pub enum UiEvent {
     Status(ServiceStatus),
     /// Persisted user settings loaded.
     Settings(Settings),
+    /// Historical usage report response received.
+    Usage(UsageReport),
+    /// Full list of configured usage alerts loaded.
+    Alerts(Vec<AlertRule>),
+    /// Single created or updated alert rule saved.
+    AlertSaved(AlertRule),
+    /// Real-time notification that a usage alert crossed its threshold.
+    AlertFired(AlertFiredEvent),
     /// Service returned an error for a request.
     Error(String),
 }
@@ -153,6 +161,7 @@ async fn run_session(
         RequestPayload::Subscribe,
         RequestPayload::GetStatus,
         RequestPayload::ListRules,
+        RequestPayload::ListAlerts,
         RequestPayload::GetSettings,
         RequestPayload::GetSnapshot,
     ] {
@@ -206,6 +215,15 @@ fn dispatch_server_msg(msg: ServerMessage, on_event: &impl Fn(UiEvent)) {
             Ok(ResponseData::Settings(settings)) => {
                 on_event(UiEvent::Settings(settings));
             }
+            Ok(ResponseData::Usage(report)) => {
+                on_event(UiEvent::Usage(report));
+            }
+            Ok(ResponseData::Alerts(alerts)) => {
+                on_event(UiEvent::Alerts(alerts));
+            }
+            Ok(ResponseData::Alert(alert)) => {
+                on_event(UiEvent::AlertSaved(alert));
+            }
             Ok(_) => {}
             Err(err) => {
                 on_event(UiEvent::Error(format!(
@@ -228,7 +246,9 @@ fn dispatch_server_msg(msg: ServerMessage, on_event: &impl Fn(UiEvent)) {
             ServerEvent::ServiceState(status) => {
                 on_event(UiEvent::Status(status))
             }
-            ServerEvent::AlertFired(_) => {}
+            ServerEvent::AlertFired(alert_evt) => {
+                on_event(UiEvent::AlertFired(alert_evt));
+            }
         },
     }
 }

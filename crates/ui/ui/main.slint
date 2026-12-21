@@ -1,14 +1,21 @@
 import { Button, Palette } from "std-widgets.slint";
 import { LimitDialog } from "components/limit_dialog.slint";
 import { NavRail } from "components/nav_rail.slint";
-import { AppRow, RuleRow } from "models.slint";
+import {
+    AlertHistoryRow,
+    AlertRow,
+    AppRow,
+    RuleRow,
+    UsageAppRow,
+} from "models.slint";
+import { AlertsPage } from "pages/alerts_page.slint";
 import { LivePage } from "pages/live_page.slint";
-import { PlaceholderPage } from "pages/placeholders.slint";
 import { RulesPage } from "pages/rules_page.slint";
 import { SettingsPage } from "pages/settings_page.slint";
+import { UsagePage } from "pages/usage_page.slint";
 import { Theme } from "theme.slint";
 
-export { AppRow, RuleRow }
+export { AlertHistoryRow, AlertRow, AppRow, RuleRow, UsageAppRow }
 
 export component MainWindow inherits Window {
     title: "NetMonitor";
@@ -25,8 +32,10 @@ export component MainWindow inherits Window {
     in-out property <bool> paused: false;
     in-out property <bool> shaping-active: false;
     in-out property <int> rules-count: 0;
+    in-out property <int> alerts-count: 0;
     in-out property <string> service-version: "—";
     in-out property <string> error-message: "";
+    in-out property <string> alert-banner-message: "";
 
     // Theme control: 0 = System, 1 = Dark, 2 = Light
     in-out property <int> theme-index: 0;
@@ -72,6 +81,29 @@ export component MainWindow inherits Window {
     in-out property <int> global-up-unit: 1;
     in-out property <[RuleRow]> rules;
 
+    // Usage page state
+    in-out property <int> usage-range-index: 1;
+    in-out property <string> usage-filter-app-name: "";
+    in-out property <string> usage-total-bytes-text: "0 B";
+    in-out property <string> usage-down-bytes-text: "0 B";
+    in-out property <string> usage-up-bytes-text: "0 B";
+    in-out property <image> usage-chart;
+    in-out property <string> usage-chart-max-label: "100 KB";
+    in-out property <string> usage-chart-mid-label: "50 KB";
+    in-out property <string> usage-axis-start-label: "-24h";
+    in-out property <string> usage-axis-mid-label: "-12h";
+    in-out property <string> usage-axis-end-label: "Now";
+    in-out property <[UsageAppRow]> usage-top-apps;
+
+    // Alerts page state
+    in-out property <[string]> alert-target-options: ["All applications (Total)"];
+    in-out property <int> alert-draft-target-index: 0;
+    in-out property <int> alert-draft-period-index: 0;
+    in-out property <string> alert-draft-threshold-value: "1";
+    in-out property <int> alert-draft-threshold-unit: 1;
+    in-out property <[AlertRow]> alerts;
+    in-out property <[AlertHistoryRow]> recent-fired-alerts;
+
     // Limit dialog state
     in-out property <bool> dialog-open: false;
     in-out property <string> dialog-app-key: "";
@@ -87,6 +119,7 @@ export component MainWindow inherits Window {
     in-out property <bool> dialog-rule-blocked: false;
 
     // Callbacks handled in Rust
+    callback tab-changed(int);
     callback search-changed(string);
     callback active-only-toggled(bool);
     callback pause-toggled(bool);
@@ -101,9 +134,18 @@ export component MainWindow inherits Window {
     callback clear-global-limit();
     callback toggle-rule-enabled(string, bool);
     callback delete-rule(string);
+    callback usage-range-selected(int);
+    callback usage-app-selected(string);
+    callback usage-clear-filter();
+    callback usage-refresh-clicked();
+    callback add-alert();
+    callback toggle-alert-enabled(int, bool);
+    callback delete-alert(int);
+    callback clear-recent-fired();
     callback theme-selected(int);
     callback speed-unit-selected(int);
     callback dismiss-error();
+    callback dismiss-alert-banner();
 
     HorizontalLayout {
         spacing: 0px;
@@ -114,7 +156,11 @@ export component MainWindow inherits Window {
             paused: root.paused;
             shaping-active: root.shaping-active;
             rules-count: root.rules-count;
-            select-tab(idx) => { root.active-tab = idx; }
+            alerts-count: root.alerts-count;
+            select-tab(idx) => {
+                root.active-tab = idx;
+                root.tab-changed(idx);
+            }
         }
 
         VerticalLayout {
@@ -166,6 +212,46 @@ export component MainWindow inherits Window {
                     Button {
                         text: "Dismiss";
                         clicked => { root.dismiss-error(); }
+                    }
+                }
+            }
+
+            // Triggered alert banner
+            if root.alert-banner-message != "" : Rectangle {
+                border-radius: 8px;
+                background: Theme.accent-warn-bg;
+                border-width: 1px;
+                border-color: Theme.accent-warn;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    Text {
+                        text: root.alert-banner-message;
+                        font-size: 12px;
+                        font-weight: 500;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button {
+                            text: "View alerts";
+                            clicked => {
+                                root.active-tab = 3;
+                                root.tab-changed(3);
+                                root.dismiss-alert-banner();
+                            }
+                        }
+                        Button {
+                            text: "Dismiss";
+                            clicked => { root.dismiss-alert-banner(); }
+                        }
                     }
                 }
             }
@@ -230,16 +316,43 @@ export component MainWindow inherits Window {
                 delete-rule(k) => { root.delete-rule(k); }
             }
 
-            if root.active-tab == 2 : PlaceholderPage {
+            if root.active-tab == 2 : UsagePage {
                 vertical-stretch: 1;
-                title: "Historical usage analytics";
-                description: "Per-minute traffic is already being saved to SQLite. Hourly and daily rollups, date-range charts, and top-consumer summaries arrive in Phase 5.";
+                connected: root.connected;
+                range-index: root.usage-range-index;
+                filter-app-name: root.usage-filter-app-name;
+                total-bytes-text: root.usage-total-bytes-text;
+                down-bytes-text: root.usage-down-bytes-text;
+                up-bytes-text: root.usage-up-bytes-text;
+                usage-chart: root.usage-chart;
+                chart-max-label: root.usage-chart-max-label;
+                chart-mid-label: root.usage-chart-mid-label;
+                axis-start-label: root.usage-axis-start-label;
+                axis-mid-label: root.usage-axis-mid-label;
+                axis-end-label: root.usage-axis-end-label;
+                top-apps: root.usage-top-apps;
+
+                range-selected(idx) => { root.usage-range-selected(idx); }
+                app-selected(k) => { root.usage-app-selected(k); }
+                clear-app-filter => { root.usage-clear-filter(); }
+                refresh-clicked => { root.usage-refresh-clicked(); }
             }
 
-            if root.active-tab == 3 : PlaceholderPage {
+            if root.active-tab == 3 : AlertsPage {
                 vertical-stretch: 1;
-                title: "Data usage alerts";
-                description: "Configure per-application or machine-wide daily, weekly, and monthly thresholds with native Windows notifications in Phase 5.";
+                connected: root.connected;
+                target-options: root.alert-target-options;
+                draft-target-index <=> root.alert-draft-target-index;
+                draft-period-index <=> root.alert-draft-period-index;
+                draft-threshold-value <=> root.alert-draft-threshold-value;
+                draft-threshold-unit <=> root.alert-draft-threshold-unit;
+                alerts: root.alerts;
+                recent-fired: root.recent-fired-alerts;
+
+                add-alert => { root.add-alert(); }
+                toggle-alert-enabled(id, en) => { root.toggle-alert-enabled(id, en); }
+                delete-alert(id) => { root.delete-alert(id); }
+                clear-recent-fired => { root.clear-recent-fired(); }
             }
 
             if root.active-tab == 4 : SettingsPage {

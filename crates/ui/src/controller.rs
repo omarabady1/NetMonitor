@@ -2,27 +2,41 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use protocol::{
-    AppKey, AppTraffic, GlobalLimit, RequestPayload, Rule, Settings, Snapshot,
-    SpeedUnit, ThemePreference,
+    AlertFiredEvent, AlertPeriod, AlertRule, AppKey, AppTraffic,
+    AppUsageSummary, GlobalLimit, RequestPayload, Rule, Settings, Snapshot,
+    SpeedUnit, ThemePreference, UsageGranularity, UsageReport,
 };
 use slint::{ModelRc, SharedString, VecModel};
 
-use crate::chart::{RateSample, render_speed_chart};
+use crate::chart::{
+    RateSample, UsageBucket, render_speed_chart, render_usage_bar_chart,
+};
 use crate::format::{
-    display_name_from_key, format_bytes, format_speed, parse_limit_input,
+    display_name_from_key, format_alert_period, format_bytes, format_speed,
+    format_utc_hms, parse_bytes_threshold, parse_limit_input,
     split_limit_for_input,
 };
 use crate::icons::IconCache;
 use crate::ipc::{IpcClient, UiEvent};
-use crate::{AppRow, MainWindow, RuleRow};
+use crate::notify;
+use crate::{
+    AlertHistoryRow, AlertRow, AppRow, MainWindow, RuleRow, UsageAppRow,
+};
 
 const HISTORY_CAPACITY: usize = 300;
 const HERO_CHART_W: u32 = 1200;
 const HERO_CHART_H: u32 = 260;
 const MINI_CHART_W: u32 = 960;
 const MINI_CHART_H: u32 = 160;
+const USAGE_CHART_W: u32 = 1200;
+const USAGE_CHART_H: u32 = 240;
+const MAX_RECENT_ALERTS: usize = 25;
+const MS_PER_MINUTE: u64 = 60_000;
+const MS_PER_HOUR: u64 = 3_600_000;
+const MS_PER_DAY: u64 = 86_400_000;
 
 /// Owns all UI-thread state for the Slint [`MainWindow`].
 pub struct UiController {
@@ -30,6 +44,10 @@ pub struct UiController {
     icons: IconCache,
     apps_model: Rc<VecModel<AppRow>>,
     rules_model: Rc<VecModel<RuleRow>>,
+    usage_apps_model: Rc<VecModel<UsageAppRow>>,
+    alerts_model: Rc<VecModel<AlertRow>>,
+    recent_alerts_model: Rc<VecModel<AlertHistoryRow>>,
+    alert_targets_model: Rc<VecModel<SharedString>>,
 
     snapshot: Option<Snapshot>,
     rules: HashMap<String, Rule>,
@@ -47,6 +65,18 @@ pub struct UiController {
     sort_col: i32,
     sort_desc: bool,
     selected_key: Option<String>,
+
+    usage_range_index: i32,
+    usage_filter_app: Option<String>,
+    usage_window_start_ms: u64,
+    usage_window_step_ms: u64,
+    usage_bucket_count: usize,
+    usage_buckets: Vec<UsageBucket>,
+    usage_all_top_apps: Vec<AppUsageSummary>,
+
+    alerts: Vec<AlertRule>,
+    recent_fired: VecDeque<AlertFiredEvent>,
+    alert_target_keys: Vec<Option<String>>,
 }
 
 impl UiController {
@@ -54,14 +84,32 @@ impl UiController {
     pub fn new(win: &MainWindow, ipc: IpcClient) -> Self {
         let apps_model = Rc::new(VecModel::default());
         let rules_model = Rc::new(VecModel::default());
+        let usage_apps_model = Rc::new(VecModel::default());
+        let alerts_model = Rc::new(VecModel::default());
+        let recent_alerts_model = Rc::new(VecModel::default());
+        let alert_targets_model =
+            Rc::new(VecModel::from(vec![SharedString::from(
+                "All applications (Total)",
+            )]));
+
         win.set_apps(ModelRc::from(apps_model.clone()));
         win.set_rules(ModelRc::from(rules_model.clone()));
+        win.set_usage_top_apps(ModelRc::from(usage_apps_model.clone()));
+        win.set_alerts(ModelRc::from(alerts_model.clone()));
+        win.set_recent_fired_alerts(ModelRc::from(recent_alerts_model.clone()));
+        win.set_alert_target_options(ModelRc::from(
+            alert_targets_model.clone(),
+        ));
 
         let controller = Self {
             ipc,
             icons: IconCache::new(),
             apps_model,
             rules_model,
+            usage_apps_model,
+            alerts_model,
+            recent_alerts_model,
+            alert_targets_model,
             snapshot: None,
             rules: HashMap::new(),
             global_limit: GlobalLimit::default(),
@@ -76,8 +124,19 @@ impl UiController {
             sort_col: 1,
             sort_desc: true,
             selected_key: None,
+            usage_range_index: 1,
+            usage_filter_app: None,
+            usage_window_start_ms: 0,
+            usage_window_step_ms: MS_PER_HOUR,
+            usage_bucket_count: 24,
+            usage_buckets: Vec::new(),
+            usage_all_top_apps: Vec::new(),
+            alerts: Vec::new(),
+            recent_fired: VecDeque::new(),
+            alert_target_keys: vec![None],
         };
         controller.refresh_charts(win);
+        controller.refresh_usage_chart(win);
         controller
     }
 
@@ -88,12 +147,14 @@ impl UiController {
                 win.set_connected(connected);
                 if connected {
                     win.set_error_message(SharedString::new());
+                    self.request_usage(win);
                 }
             }
             UiEvent::Tick(snapshot) => {
                 self.record_tick(snapshot);
                 self.refresh_live_view(win);
                 self.refresh_rules_model();
+                self.refresh_alert_target_options();
             }
             UiEvent::RulesChanged {
                 global,
@@ -131,10 +192,40 @@ impl UiController {
                 win.set_speed_unit_index(unit_to_index(settings.speed_unit));
                 self.refresh_live_view(win);
                 self.refresh_rules_model();
+                self.refresh_usage_chart(win);
+            }
+            UiEvent::Usage(report) => {
+                self.apply_usage_report(win, report);
+            }
+            UiEvent::Alerts(alerts) => {
+                self.alerts = alerts;
+                self.refresh_alerts_model(win);
+            }
+            UiEvent::AlertSaved(saved) => {
+                if let Some(slot) =
+                    self.alerts.iter_mut().find(|a| a.id == saved.id)
+                {
+                    *slot = saved;
+                } else {
+                    self.alerts.push(saved);
+                }
+                self.refresh_alerts_model(win);
+            }
+            UiEvent::AlertFired(evt) => {
+                self.handle_alert_fired(win, evt);
             }
             UiEvent::Error(msg) => {
                 win.set_error_message(SharedString::from(msg));
             }
+        }
+    }
+
+    pub fn on_tab_changed(&mut self, win: &MainWindow, idx: i32) {
+        if idx == 2 {
+            self.request_usage(win);
+        } else if idx == 3 {
+            self.refresh_alert_target_options();
+            self.ipc.send(RequestPayload::ListAlerts);
         }
     }
 
@@ -307,9 +398,99 @@ impl UiController {
         self.settings.theme = index_to_theme(idx);
         win.invoke_apply_theme_preference(idx);
         self.refresh_charts(win);
+        self.refresh_usage_chart(win);
         self.ipc.send(RequestPayload::UpdateSettings {
             settings: self.settings.clone(),
         });
+    }
+
+    pub fn on_usage_range_selected(&mut self, win: &MainWindow, idx: i32) {
+        self.usage_range_index = idx.clamp(0, 3);
+        self.usage_filter_app = None;
+        win.set_usage_range_index(self.usage_range_index);
+        win.set_usage_filter_app_name(SharedString::new());
+        self.request_usage(win);
+    }
+
+    pub fn on_usage_app_selected(&mut self, win: &MainWindow, app_key: String) {
+        let key = app_key.to_lowercase();
+        if self.usage_filter_app.as_deref() == Some(key.as_str()) {
+            self.usage_filter_app = None;
+            win.set_usage_filter_app_name(SharedString::new());
+        } else {
+            let name = self
+                .known_names
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| display_name_from_key(&key));
+            self.usage_filter_app = Some(key);
+            win.set_usage_filter_app_name(SharedString::from(name));
+        }
+        self.refresh_usage_top_apps_model();
+        self.request_usage(win);
+    }
+
+    pub fn on_usage_clear_filter(&mut self, win: &MainWindow) {
+        self.usage_filter_app = None;
+        win.set_usage_filter_app_name(SharedString::new());
+        self.refresh_usage_top_apps_model();
+        self.request_usage(win);
+    }
+
+    pub fn on_usage_refresh(&mut self, win: &MainWindow) {
+        self.request_usage(win);
+    }
+
+    pub fn on_add_alert(&mut self, win: &MainWindow) {
+        let raw_threshold = win.get_alert_draft_threshold_value();
+        let unit = win.get_alert_draft_threshold_unit();
+        let Some(threshold_bytes) = parse_bytes_threshold(&raw_threshold, unit)
+        else {
+            win.set_error_message(SharedString::from(
+                "Enter a positive alert threshold (e.g. 500 MB or 5 GB).",
+            ));
+            return;
+        };
+
+        let target_idx = win.get_alert_draft_target_index().max(0) as usize;
+        let app_key = self
+            .alert_target_keys
+            .get(target_idx)
+            .and_then(|k| k.clone())
+            .map(AppKey);
+        let period = index_to_alert_period(win.get_alert_draft_period_index());
+
+        self.ipc.send(RequestPayload::SetAlert {
+            alert: AlertRule {
+                id: 0,
+                app_key,
+                period,
+                threshold_bytes,
+                enabled: true,
+            },
+        });
+        win.set_error_message(SharedString::new());
+    }
+
+    pub fn on_toggle_alert_enabled(&mut self, id: i32, enabled: bool) {
+        let id64 = i64::from(id);
+        if let Some(existing) = self.alerts.iter().find(|a| a.id == id64) {
+            let mut updated = existing.clone();
+            updated.enabled = enabled;
+            self.ipc.send(RequestPayload::SetAlert { alert: updated });
+        }
+    }
+
+    pub fn on_delete_alert(&mut self, win: &MainWindow, id: i32) {
+        let id64 = i64::from(id);
+        self.alerts.retain(|a| a.id != id64);
+        self.refresh_alerts_model(win);
+        self.ipc.send(RequestPayload::DeleteAlert { id: id64 });
+    }
+
+    pub fn on_clear_recent_fired(&mut self) {
+        self.recent_fired.clear();
+        self.recent_alerts_model.set_vec(Vec::new());
     }
 
     pub fn on_speed_unit_selected(&mut self, win: &MainWindow, idx: i32) {
@@ -586,6 +767,307 @@ impl UiController {
         win.set_global_down_unit(down_unit);
         win.set_global_up_value(SharedString::from(up_val));
         win.set_global_up_unit(up_unit);
+    }
+
+    fn request_usage(&mut self, win: &MainWindow) {
+        let now_ms = unix_now_ms();
+        let (granularity, step_ms, count, labels) = match self.usage_range_index
+        {
+            0 => (
+                UsageGranularity::Minute,
+                MS_PER_MINUTE,
+                60usize,
+                ("-60m", "-30m", "Now"),
+            ),
+            2 => (
+                UsageGranularity::Day,
+                MS_PER_DAY,
+                7usize,
+                ("7d ago", "3d ago", "Today"),
+            ),
+            3 => (
+                UsageGranularity::Day,
+                MS_PER_DAY,
+                30usize,
+                ("30d ago", "15d ago", "Today"),
+            ),
+            _ => (
+                UsageGranularity::Hour,
+                MS_PER_HOUR,
+                24usize,
+                ("-24h", "-12h", "Now"),
+            ),
+        };
+
+        let end_bucket = now_ms - (now_ms % step_ms);
+        let start_bucket =
+            end_bucket.saturating_sub(((count - 1) as u64) * step_ms);
+        self.usage_window_start_ms = start_bucket;
+        self.usage_window_step_ms = step_ms;
+        self.usage_bucket_count = count;
+
+        win.set_usage_axis_start_label(SharedString::from(labels.0));
+        win.set_usage_axis_mid_label(SharedString::from(labels.1));
+        win.set_usage_axis_end_label(SharedString::from(labels.2));
+
+        self.ipc.send(RequestPayload::GetUsage {
+            app_key: self.usage_filter_app.clone().map(AppKey),
+            from_ms: start_bucket,
+            to_ms: now_ms,
+            granularity,
+        });
+    }
+
+    fn apply_usage_report(&mut self, win: &MainWindow, report: UsageReport) {
+        for app in &report.top_apps {
+            let key = app.app_key.0.to_lowercase();
+            self.known_names
+                .entry(key.clone())
+                .or_insert_with(|| app.display_name.clone());
+            if let Some(path) = &app.exe_path {
+                self.known_exe_paths
+                    .entry(key)
+                    .or_insert_with(|| path.clone());
+            }
+        }
+        self.refresh_alert_target_options();
+
+        if self.usage_filter_app.is_none() {
+            self.usage_all_top_apps = report.top_apps;
+        }
+
+        let mut total_down = 0u64;
+        let mut total_up = 0u64;
+        let mut buckets = vec![UsageBucket::default(); self.usage_bucket_count];
+        for pt in &report.series {
+            total_down = total_down.saturating_add(pt.bytes_down);
+            total_up = total_up.saturating_add(pt.bytes_up);
+            if pt.timestamp_ms >= self.usage_window_start_ms
+                && self.usage_window_step_ms > 0
+            {
+                let idx = ((pt.timestamp_ms - self.usage_window_start_ms)
+                    / self.usage_window_step_ms)
+                    as usize;
+                if let Some(slot) = buckets.get_mut(idx) {
+                    slot.bytes_down =
+                        slot.bytes_down.saturating_add(pt.bytes_down);
+                    slot.bytes_up = slot.bytes_up.saturating_add(pt.bytes_up);
+                }
+            }
+        }
+
+        self.usage_buckets = buckets;
+        let total = total_down.saturating_add(total_up);
+        win.set_usage_total_bytes_text(SharedString::from(format_bytes(total)));
+        win.set_usage_down_bytes_text(SharedString::from(format_bytes(
+            total_down,
+        )));
+        win.set_usage_up_bytes_text(SharedString::from(format_bytes(total_up)));
+
+        self.refresh_usage_chart(win);
+        self.refresh_usage_top_apps_model();
+    }
+
+    fn refresh_usage_chart(&self, win: &MainWindow) {
+        let is_dark = win.get_is_dark_mode();
+        let (img, y_max) = render_usage_bar_chart(
+            &self.usage_buckets,
+            USAGE_CHART_W,
+            USAGE_CHART_H,
+            is_dark,
+        );
+        win.set_usage_chart(img);
+        win.set_usage_chart_max_label(SharedString::from(format_bytes(y_max)));
+        win.set_usage_chart_mid_label(SharedString::from(format_bytes(
+            y_max / 2,
+        )));
+    }
+
+    fn refresh_usage_top_apps_model(&mut self) {
+        let grand_total: u64 = self
+            .usage_all_top_apps
+            .iter()
+            .map(|a| a.bytes_down.saturating_add(a.bytes_up))
+            .sum();
+
+        let rows: Vec<UsageAppRow> = self
+            .usage_all_top_apps
+            .iter()
+            .map(|app| {
+                let key = app.app_key.0.to_lowercase();
+                let total = app.bytes_down.saturating_add(app.bytes_up);
+                let share = if grand_total > 0 {
+                    total as f32 / grand_total as f32
+                } else {
+                    0.0
+                };
+                let icon = self.icons.icon_for(&key, app.exe_path.as_deref());
+                UsageAppRow {
+                    app_key: SharedString::from(&key),
+                    display_name: SharedString::from(&app.display_name),
+                    exe_path: SharedString::from(
+                        app.exe_path.as_deref().unwrap_or(""),
+                    ),
+                    icon,
+                    down_text: SharedString::from(format_bytes(app.bytes_down)),
+                    up_text: SharedString::from(format_bytes(app.bytes_up)),
+                    total_text: SharedString::from(format_bytes(total)),
+                    share_percent: share,
+                    share_text: SharedString::from(format!(
+                        "{:.0}%",
+                        share * 100.0
+                    )),
+                    is_selected: self.usage_filter_app.as_deref()
+                        == Some(key.as_str()),
+                }
+            })
+            .collect();
+        self.usage_apps_model.set_vec(rows);
+    }
+
+    fn refresh_alerts_model(&mut self, win: &MainWindow) {
+        let active_count = self.alerts.iter().filter(|a| a.enabled).count();
+        win.set_alerts_count(active_count as i32);
+
+        let rows: Vec<AlertRow> = self
+            .alerts
+            .iter()
+            .map(|alert| match &alert.app_key {
+                Some(app_key) => {
+                    let key = app_key.0.to_lowercase();
+                    let name = self
+                        .known_names
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| display_name_from_key(&key));
+                    let exe_path =
+                        self.known_exe_paths.get(&key).cloned().or_else(|| {
+                            key.contains('\\').then(|| key.clone())
+                        });
+                    let icon = self.icons.icon_for(&key, exe_path.as_deref());
+                    AlertRow {
+                        id: alert.id as i32,
+                        target_name: SharedString::from(name),
+                        target_subtitle: SharedString::from(
+                            exe_path.unwrap_or(key),
+                        ),
+                        icon,
+                        period_text: SharedString::from(format_alert_period(
+                            alert.period,
+                        )),
+                        threshold_text: SharedString::from(format_bytes(
+                            alert.threshold_bytes,
+                        )),
+                        enabled: alert.enabled,
+                    }
+                }
+                None => AlertRow {
+                    id: alert.id as i32,
+                    target_name: SharedString::from("All applications (Total)"),
+                    target_subtitle: SharedString::from(
+                        "Combined machine download + upload",
+                    ),
+                    icon: self.icons.icon_for("system", None),
+                    period_text: SharedString::from(format_alert_period(
+                        alert.period,
+                    )),
+                    threshold_text: SharedString::from(format_bytes(
+                        alert.threshold_bytes,
+                    )),
+                    enabled: alert.enabled,
+                },
+            })
+            .collect();
+        self.alerts_model.set_vec(rows);
+    }
+
+    fn refresh_alert_target_options(&mut self) {
+        let mut entries: Vec<(String, String)> = self
+            .known_names
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        entries.sort_by(|a, b| {
+            a.1.to_lowercase()
+                .cmp(&b.1.to_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut new_keys: Vec<Option<String>> =
+            Vec::with_capacity(entries.len() + 1);
+        new_keys.push(None);
+        for (k, _) in &entries {
+            new_keys.push(Some(k.clone()));
+        }
+
+        if new_keys == self.alert_target_keys {
+            return;
+        }
+
+        let mut labels: Vec<SharedString> =
+            Vec::with_capacity(entries.len() + 1);
+        labels.push(SharedString::from("All applications (Total)"));
+        for (_, name) in entries {
+            labels.push(SharedString::from(name));
+        }
+
+        self.alert_target_keys = new_keys;
+        self.alert_targets_model.set_vec(labels);
+    }
+
+    fn handle_alert_fired(&mut self, win: &MainWindow, evt: AlertFiredEvent) {
+        let period_label = format_alert_period(evt.period);
+        let used_text = format_bytes(evt.used_bytes);
+        let thresh_text = format_bytes(evt.threshold_bytes);
+
+        let title = format!("NetMonitor alert: {}", evt.display_name);
+        let body = format!(
+            "{period_label} usage reached {used_text} (limit: {thresh_text})"
+        );
+        notify::show_toast(title, body.clone());
+
+        win.set_alert_banner_message(SharedString::from(format!(
+            "{} — {body}",
+            evt.display_name
+        )));
+
+        self.recent_fired.push_front(evt);
+        while self.recent_fired.len() > MAX_RECENT_ALERTS {
+            self.recent_fired.pop_back();
+        }
+        let rows: Vec<AlertHistoryRow> = self
+            .recent_fired
+            .iter()
+            .map(|item| AlertHistoryRow {
+                target_name: SharedString::from(&item.display_name),
+                period_text: SharedString::from(format_alert_period(
+                    item.period,
+                )),
+                detail_text: SharedString::from(format!(
+                    "Used {} (threshold: {})",
+                    format_bytes(item.used_bytes),
+                    format_bytes(item.threshold_bytes),
+                )),
+                time_text: SharedString::from(format_utc_hms(
+                    item.timestamp_ms,
+                )),
+            })
+            .collect();
+        self.recent_alerts_model.set_vec(rows);
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn index_to_alert_period(idx: i32) -> AlertPeriod {
+    match idx {
+        1 => AlertPeriod::Weekly,
+        2 => AlertPeriod::Monthly,
+        _ => AlertPeriod::Daily,
     }
 }
 

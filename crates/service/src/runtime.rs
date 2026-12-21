@@ -30,6 +30,7 @@ pub const DEFAULT_LOG_DIR: &str = r"C:\ProgramData\NetMonitor\logs";
 const TOP_APPS_LIMIT: usize = 15;
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const USAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
 const MS_PER_MINUTE: u64 = 60_000;
 
 /// Configuration for running the NetMonitor service runtime.
@@ -89,6 +90,7 @@ pub async fn run(
         monitor,
         initial_policy,
     )?);
+    state.run_retention_maintenance(unix_now_ms());
 
     let (ipc_stop_tx, ipc_stop_rx) = watch::channel(false);
     let ipc_state = Arc::clone(&state);
@@ -109,6 +111,7 @@ pub async fn run(
     interval.tick().await;
 
     let mut last_tick = Instant::now();
+    let mut last_maintenance = Instant::now();
     let mut tick_count = 0u64;
 
     loop {
@@ -132,7 +135,19 @@ pub async fn run(
                 let now_ms = unix_now_ms();
 
                 let counters = state.take_counters();
-                usage_acc.record(&counters, resolver.as_ref(), now_ms, state.storage());
+                if usage_acc.record(
+                    &counters,
+                    resolver.as_ref(),
+                    now_ms,
+                    state.storage(),
+                ) {
+                    state.evaluate_alerts(now_ms);
+                }
+
+                if last_maintenance.elapsed() >= MAINTENANCE_INTERVAL {
+                    state.run_retention_maintenance(now_ms);
+                    last_maintenance = Instant::now();
+                }
 
                 let snapshot =
                     aggregator.tick(counters, elapsed, resolver.as_ref(), now_ms);
@@ -180,16 +195,19 @@ impl MinuteAccumulator {
         }
     }
 
+    /// Records per-PID traffic and returns `true` if a flush to SQLite
+    /// occurred during this tick.
     fn record(
         &mut self,
         per_pid: &HashMap<u32, (u64, u64)>,
         resolver: &dyn ProcessResolver,
         now_ms: u64,
         storage: &Storage,
-    ) {
+    ) -> bool {
+        let mut flushed = false;
         let minute = floor_minute(now_ms);
         if minute != self.bucket_ts_ms {
-            self.flush(storage);
+            flushed |= self.flush(storage);
             self.bucket_ts_ms = minute;
         }
 
@@ -207,25 +225,30 @@ impl MinuteAccumulator {
         }
 
         if self.last_flush.elapsed() >= USAGE_FLUSH_INTERVAL {
-            self.flush(storage);
+            flushed |= self.flush(storage);
         }
+        flushed
     }
 
-    fn flush(&mut self, storage: &Storage) {
+    fn flush(&mut self, storage: &Storage) -> bool {
         if self.pending.is_empty() {
             self.last_flush = Instant::now();
-            return;
+            return false;
         }
         let rows: Vec<(AppKey, String, u64, u64)> = self
             .pending
             .drain()
             .map(|(k, (name, down, up))| (k, name, down, up))
             .collect();
-        if let Err(err) = storage.record_usage_minute(self.bucket_ts_ms, &rows)
-        {
-            warn!(error = %err, "failed to flush per-minute usage to SQLite");
-        }
+        let ok = match storage.record_usage_minute(self.bucket_ts_ms, &rows) {
+            Ok(()) => true,
+            Err(err) => {
+                warn!(error = %err, "failed to flush per-minute usage to SQLite");
+                false
+            }
+        };
         self.last_flush = Instant::now();
+        ok
     }
 }
 

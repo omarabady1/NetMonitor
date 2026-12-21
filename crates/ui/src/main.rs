@@ -7,6 +7,7 @@ mod controller;
 mod format;
 mod icons;
 mod ipc;
+mod notify;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -63,6 +64,15 @@ fn dispatch_event(win: &MainWindow, event: ipc::UiEvent) {
 }
 
 fn wire_callbacks(win: &MainWindow, controller: &Rc<RefCell<UiController>>) {
+    {
+        let ctrl = Rc::clone(controller);
+        let weak = win.as_weak();
+        win.on_tab_changed(move |idx| {
+            if let Some(w) = weak.upgrade() {
+                ctrl.borrow_mut().on_tab_changed(&w, idx);
+            }
+        });
+    }
     {
         let ctrl = Rc::clone(controller);
         win.on_search_changed(move |q| {
@@ -172,6 +182,72 @@ fn wire_callbacks(win: &MainWindow, controller: &Rc<RefCell<UiController>>) {
     {
         let ctrl = Rc::clone(controller);
         let weak = win.as_weak();
+        win.on_usage_range_selected(move |idx| {
+            if let Some(w) = weak.upgrade() {
+                ctrl.borrow_mut().on_usage_range_selected(&w, idx);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        let weak = win.as_weak();
+        win.on_usage_app_selected(move |key| {
+            if let Some(w) = weak.upgrade() {
+                ctrl.borrow_mut().on_usage_app_selected(&w, key.to_string());
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        let weak = win.as_weak();
+        win.on_usage_clear_filter(move || {
+            if let Some(w) = weak.upgrade() {
+                ctrl.borrow_mut().on_usage_clear_filter(&w);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        let weak = win.as_weak();
+        win.on_usage_refresh_clicked(move || {
+            if let Some(w) = weak.upgrade() {
+                ctrl.borrow_mut().on_usage_refresh(&w);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        let weak = win.as_weak();
+        win.on_add_alert(move || {
+            if let Some(w) = weak.upgrade() {
+                ctrl.borrow_mut().on_add_alert(&w);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        win.on_toggle_alert_enabled(move |id, enabled| {
+            ctrl.borrow_mut().on_toggle_alert_enabled(id, enabled);
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        let weak = win.as_weak();
+        win.on_delete_alert(move |id| {
+            if let Some(w) = weak.upgrade() {
+                ctrl.borrow_mut().on_delete_alert(&w, id);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        win.on_clear_recent_fired(move || {
+            ctrl.borrow_mut().on_clear_recent_fired();
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        let weak = win.as_weak();
         win.on_theme_selected(move |idx| {
             if let Some(w) = weak.upgrade() {
                 ctrl.borrow_mut().on_theme_selected(&w, idx);
@@ -192,6 +268,14 @@ fn wire_callbacks(win: &MainWindow, controller: &Rc<RefCell<UiController>>) {
         win.on_dismiss_error(move || {
             if let Some(w) = weak.upgrade() {
                 w.set_error_message(slint::SharedString::new());
+            }
+        });
+    }
+    {
+        let weak = win.as_weak();
+        win.on_dismiss_alert_banner(move || {
+            if let Some(w) = weak.upgrade() {
+                w.set_alert_banner_message(slint::SharedString::new());
             }
         });
     }

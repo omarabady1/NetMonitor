@@ -67,6 +67,7 @@ export component NavRail inherits Rectangle {
     in property <bool> paused: false;
     in property <bool> shaping-active: false;
     in property <int> rules-count: 0;
+    in property <int> alerts-count: 0;
     callback select-tab(int);
 
     width: 204px;
@@ -152,6 +153,7 @@ export component NavRail inherits Rectangle {
         NavItem {
             label: "Alerts";
             active: root.active-tab == 3;
+            badge: root.alerts-count;
             clicked => { root.select-tab(3); }
         }
         NavItem {

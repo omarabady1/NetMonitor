@@ -14,6 +14,7 @@ use protocol::{
 };
 use storage::Storage;
 use tokio::sync::broadcast;
+use tracing::{info, warn};
 
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 
@@ -194,16 +195,76 @@ impl ServiceState {
         self.storage.list_alerts().map_err(storage_err)
     }
 
-    /// Inserts or updates a usage alert rule.
+    /// Inserts or updates a usage alert rule and evaluates alerts immediately
+    /// if the saved rule is enabled.
     pub fn set_alert(&self, alert: &AlertRule) -> Result<AlertRule, ApiError> {
-        self.storage
-            .upsert_alert(alert, unix_now_ms())
-            .map_err(storage_err)
+        let now_ms = unix_now_ms();
+        let saved = self
+            .storage
+            .upsert_alert(alert, now_ms)
+            .map_err(storage_err)?;
+        if saved.enabled {
+            self.evaluate_alerts(now_ms);
+        }
+        Ok(saved)
     }
 
     /// Deletes a usage alert rule.
     pub fn delete_alert(&self, id: i64) -> Result<(), ApiError> {
         self.storage.delete_alert(id).map_err(storage_err)
+    }
+
+    /// Evaluates enabled usage alerts against SQLite totals and broadcasts
+    /// [`ServerEvent::AlertFired`] for each newly crossed threshold.
+    pub fn evaluate_alerts(&self, now_ms: u64) {
+        match self.storage.evaluate_alerts(now_ms) {
+            Ok(fired) => {
+                for event in fired {
+                    info!(
+                        alert_id = event.alert_id,
+                        target = %event.display_name,
+                        used_bytes = event.used_bytes,
+                        threshold_bytes = event.threshold_bytes,
+                        "usage alert triggered"
+                    );
+                    let _ = self.events_tx.send(ServerEvent::AlertFired(event));
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to evaluate usage alerts");
+            }
+        }
+    }
+
+    /// Prunes expired per-minute and per-hour usage buckets using the user's
+    /// configured retention settings.
+    pub fn run_retention_maintenance(&self, now_ms: u64) {
+        let settings = match self.storage.get_settings() {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(error = %err, "failed to read settings for pruning");
+                return;
+            }
+        };
+        match self.storage.prune_old_usage(
+            now_ms,
+            settings.retention_minute_days,
+            settings.retention_hour_days,
+        ) {
+            Ok(stats)
+                if stats.deleted_minutes > 0 || stats.deleted_hours > 0 =>
+            {
+                info!(
+                    deleted_minutes = stats.deleted_minutes,
+                    deleted_hours = stats.deleted_hours,
+                    "pruned expired usage history buckets"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(error = %err, "failed to prune expired usage buckets");
+            }
+        }
     }
 
     /// Subscribes to live [`ServerEvent`] broadcasts.

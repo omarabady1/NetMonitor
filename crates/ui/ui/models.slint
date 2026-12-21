@@ -28,3 +28,33 @@ export struct RuleRow {
     is-blocked: bool,
     enabled: bool,
 }
+
+export struct UsageAppRow {
+    app-key: string,
+    display-name: string,
+    exe-path: string,
+    icon: image,
+    down-text: string,
+    up-text: string,
+    total-text: string,
+    share-percent: float,
+    share-text: string,
+    is-selected: bool,
+}
+
+export struct AlertRow {
+    id: int,
+    target-name: string,
+    target-subtitle: string,
+    icon: image,
+    period-text: string,
+    threshold-text: string,
+    enabled: bool,
+}
+
+export struct AlertHistoryRow {
+    target-name: string,
+    period-text: string,
+    detail-text: string,
+    time-text: string,
+}

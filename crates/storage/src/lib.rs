@@ -2,6 +2,7 @@
 
 pub mod error;
 mod migrations;
+mod time_util;
 
 use std::collections::HashMap;
 use std::fs;
@@ -10,14 +11,24 @@ use std::path::Path;
 use engine::policy::PolicySnapshot;
 use parking_lot::Mutex;
 use protocol::{
-    AlertPeriod, AlertRule, AppKey, AppUsageSummary, GlobalLimit, Rule,
-    Settings, UsageGranularity, UsagePoint, UsageReport,
+    AlertFiredEvent, AlertPeriod, AlertRule, AppKey, AppUsageSummary,
+    GlobalLimit, Rule, Settings, UsageGranularity, UsagePoint, UsageReport,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 pub use error::StorageError;
+use time_util::{MS_PER_DAY, alert_period_window, floor_day, floor_hour};
+
+/// Row counts removed during a usage retention pruning pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneStats {
+    /// Expired rows deleted from `usage_minute`.
+    pub deleted_minutes: usize,
+    /// Expired rows deleted from `usage_hour`.
+    pub deleted_hours: usize,
+}
 
 const KEY_GLOBAL_LIMIT: &str = "global_limit";
 const KEY_PAUSED: &str = "paused";
@@ -175,8 +186,8 @@ impl Storage {
         write_json_setting(&conn, KEY_SETTINGS, settings)
     }
 
-    /// Accumulates per-application traffic bytes into the `usage_minute` table
-    /// for `minute_ts_ms` inside a single transaction.
+    /// Accumulates per-application traffic bytes into `usage_minute`,
+    /// `usage_hour`, and `usage_day` inside a single atomic transaction.
     pub fn record_usage_minute(
         &self,
         minute_ts_ms: u64,
@@ -185,6 +196,9 @@ impl Storage {
         if rows.is_empty() {
             return Ok(());
         }
+        let hour_ts_ms = floor_hour(minute_ts_ms);
+        let day_ts_ms = floor_day(minute_ts_ms);
+
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         for (app_key, display_name, down, up) in rows {
@@ -194,17 +208,63 @@ impl Storage {
             let canonical = app_key.0.to_lowercase();
             let app_id =
                 ensure_app(&tx, &canonical, display_name, minute_ts_ms)?;
-            tx.execute(
-                "INSERT INTO usage_minute (app_id, ts, bytes_down, bytes_up) \
-                 VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT(app_id, ts) DO UPDATE SET \
-                    bytes_down = bytes_down + excluded.bytes_down, \
-                    bytes_up = bytes_up + excluded.bytes_up",
-                params![app_id, minute_ts_ms as i64, *down as i64, *up as i64],
+            upsert_usage_bucket(
+                &tx,
+                "usage_minute",
+                app_id,
+                minute_ts_ms,
+                *down,
+                *up,
+            )?;
+            upsert_usage_bucket(
+                &tx,
+                "usage_hour",
+                app_id,
+                hour_ts_ms,
+                *down,
+                *up,
+            )?;
+            upsert_usage_bucket(
+                &tx,
+                "usage_day",
+                app_id,
+                day_ts_ms,
+                *down,
+                *up,
             )?;
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Prunes expired `usage_minute` and `usage_hour` rows according to the
+    /// configured retention windows while preserving `usage_day` indefinitely.
+    pub fn prune_old_usage(
+        &self,
+        now_ms: u64,
+        retention_minute_days: u32,
+        retention_hour_days: u32,
+    ) -> Result<PruneStats, StorageError> {
+        let min_window =
+            u64::from(retention_minute_days.max(1)).saturating_mul(MS_PER_DAY);
+        let hour_window =
+            u64::from(retention_hour_days.max(1)).saturating_mul(MS_PER_DAY);
+        let minute_cutoff = now_ms.saturating_sub(min_window);
+        let hour_cutoff = now_ms.saturating_sub(hour_window);
+
+        let conn = self.conn.lock();
+        let deleted_minutes = conn.execute(
+            "DELETE FROM usage_minute WHERE ts < ?1",
+            params![minute_cutoff as i64],
+        )?;
+        let deleted_hours = conn.execute(
+            "DELETE FROM usage_hour WHERE ts < ?1",
+            params![hour_cutoff as i64],
+        )?;
+        Ok(PruneStats {
+            deleted_minutes,
+            deleted_hours,
+        })
     }
 
     /// Queries historical usage series and top-app breakdown over
@@ -293,7 +353,17 @@ impl Storage {
         } else {
             conn.execute(
                 "UPDATE alerts \
-                 SET app_id = ?1, period = ?2, threshold_bytes = ?3, enabled = ?4 \
+                 SET app_id = ?1, \
+                     period = ?2, \
+                     threshold_bytes = ?3, \
+                     enabled = ?4, \
+                     last_fired_period = CASE \
+                         WHEN app_id IS NOT ?1 \
+                              OR period != ?2 \
+                              OR threshold_bytes != ?3 \
+                         THEN NULL \
+                         ELSE last_fired_period \
+                     END \
                  WHERE id = ?5",
                 params![
                     app_id,
@@ -320,6 +390,138 @@ impl Storage {
         conn.execute("DELETE FROM alerts WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    /// Evaluates all enabled alert rules against accumulated usage for the
+    /// current period, marking newly triggered alerts so each fires at most
+    /// once per period.
+    pub fn evaluate_alerts(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<AlertFiredEvent>, StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let alerts = load_enabled_alerts(&tx)?;
+        let mut fired = Vec::new();
+
+        for row in alerts {
+            if row.threshold_bytes == 0 {
+                continue;
+            }
+            let (period_start_ms, period_key) =
+                alert_period_window(row.period, now_ms);
+            if row.last_fired_period.as_deref() == Some(period_key.as_str()) {
+                continue;
+            }
+            let used_bytes =
+                sum_usage_bytes(&tx, row.app_id, period_start_ms, now_ms)?;
+            if used_bytes >= row.threshold_bytes {
+                tx.execute(
+                    "UPDATE alerts SET last_fired_period = ?1 WHERE id = ?2",
+                    params![period_key, row.id],
+                )?;
+                fired.push(AlertFiredEvent {
+                    alert_id: row.id,
+                    app_key: row.exe_path.map(|p| AppKey(p.to_lowercase())),
+                    display_name: row
+                        .display_name
+                        .unwrap_or_else(|| "Total".to_string()),
+                    period: row.period,
+                    used_bytes,
+                    threshold_bytes: row.threshold_bytes,
+                    timestamp_ms: now_ms,
+                });
+            }
+        }
+
+        tx.commit()?;
+        Ok(fired)
+    }
+}
+
+struct EnabledAlertRow {
+    id: i64,
+    app_id: Option<i64>,
+    exe_path: Option<String>,
+    display_name: Option<String>,
+    period: AlertPeriod,
+    threshold_bytes: u64,
+    last_fired_period: Option<String>,
+}
+
+fn upsert_usage_bucket(
+    conn: &Connection,
+    table: &str,
+    app_id: i64,
+    ts_ms: u64,
+    down: u64,
+    up: u64,
+) -> Result<(), StorageError> {
+    let sql = format!(
+        "INSERT INTO {table} (app_id, ts, bytes_down, bytes_up) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(app_id, ts) DO UPDATE SET \
+            bytes_down = bytes_down + excluded.bytes_down, \
+            bytes_up = bytes_up + excluded.bytes_up"
+    );
+    conn.execute(&sql, params![app_id, ts_ms as i64, down as i64, up as i64])?;
+    Ok(())
+}
+
+fn load_enabled_alerts(
+    conn: &Connection,
+) -> Result<Vec<EnabledAlertRow>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT al.id, al.app_id, a.exe_path, a.display_name, \
+                al.period, al.threshold_bytes, al.last_fired_period \
+         FROM alerts al \
+         LEFT JOIN apps a ON a.id = al.app_id \
+         WHERE al.enabled = 1 \
+         ORDER BY al.id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let period_str: String = row.get(4)?;
+        let threshold: i64 = row.get(5)?;
+        Ok(EnabledAlertRow {
+            id: row.get(0)?,
+            app_id: row.get(1)?,
+            exe_path: row.get(2)?,
+            display_name: row.get(3)?,
+            period: parse_alert_period(&period_str),
+            threshold_bytes: u64::try_from(threshold).unwrap_or(0),
+            last_fired_period: row.get(6)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+fn sum_usage_bytes(
+    conn: &Connection,
+    app_id: Option<i64>,
+    from_ms: u64,
+    to_ms: u64,
+) -> Result<u64, StorageError> {
+    let total: i64 = match app_id {
+        Some(id) => conn.query_row(
+            "SELECT COALESCE(SUM(bytes_down + bytes_up), 0) \
+             FROM usage_day \
+             WHERE app_id = ?1 AND ts >= ?2 AND ts <= ?3",
+            params![id, from_ms as i64, to_ms as i64],
+            |row| row.get(0),
+        )?,
+        None => conn.query_row(
+            "SELECT COALESCE(SUM(bytes_down + bytes_up), 0) \
+             FROM usage_day \
+             WHERE ts >= ?1 AND ts <= ?2",
+            params![from_ms as i64, to_ms as i64],
+            |row| row.get(0),
+        )?,
+    };
+    Ok(u64::try_from(total).unwrap_or(0))
 }
 
 fn configure_connection(conn: &mut Connection) -> Result<(), StorageError> {
@@ -659,5 +861,151 @@ mod tests {
 
         store.delete_alert(updated.id).expect("delete alert");
         assert!(store.list_alerts().expect("list empty").is_empty());
+    }
+
+    #[test]
+    fn minute_usage_rolls_up_to_hour_and_day() {
+        let store = Storage::open_in_memory().expect("open");
+        let app = AppKey::from_exe_path(r"C:\app.exe");
+        let base_day = 20_000 * MS_PER_DAY;
+
+        store
+            .record_usage_minute(
+                base_day + 60_000,
+                &[(app.clone(), "App".to_string(), 1_000, 200)],
+            )
+            .expect("first minute");
+        store
+            .record_usage_minute(
+                base_day + 120_000,
+                &[(app.clone(), "App".to_string(), 3_000, 400)],
+            )
+            .expect("second minute");
+        store
+            .record_usage_minute(
+                base_day + 3_660_000,
+                &[(app.clone(), "App".to_string(), 5_000, 600)],
+            )
+            .expect("next hour");
+
+        let hourly = store
+            .query_usage(
+                None,
+                base_day,
+                base_day + MS_PER_DAY,
+                UsageGranularity::Hour,
+            )
+            .expect("query hour");
+        assert_eq!(hourly.series.len(), 2);
+        assert_eq!(hourly.series[0].bytes_down, 4_000);
+        assert_eq!(hourly.series[1].bytes_down, 5_000);
+
+        let daily = store
+            .query_usage(
+                None,
+                base_day,
+                base_day + MS_PER_DAY,
+                UsageGranularity::Day,
+            )
+            .expect("query day");
+        assert_eq!(daily.series.len(), 1);
+        assert_eq!(daily.series[0].bytes_down, 9_000);
+        assert_eq!(daily.series[0].bytes_up, 1_200);
+    }
+
+    #[test]
+    fn prune_old_usage_respects_retention_and_keeps_days() {
+        let store = Storage::open_in_memory().expect("open");
+        let app = AppKey::from_exe_path(r"C:\app.exe");
+        let now_ms = 20_500 * MS_PER_DAY;
+        let old_100d = now_ms - 100 * MS_PER_DAY;
+        let old_10d = now_ms - 10 * MS_PER_DAY;
+        let recent = now_ms - MS_PER_DAY;
+
+        for ts in [old_100d, old_10d, recent] {
+            store
+                .record_usage_minute(
+                    ts,
+                    &[(app.clone(), "App".to_string(), 100, 50)],
+                )
+                .expect("record");
+        }
+
+        let stats = store.prune_old_usage(now_ms, 7, 90).expect("prune");
+        assert_eq!(stats.deleted_minutes, 2);
+        assert_eq!(stats.deleted_hours, 1);
+
+        let mins = store
+            .query_usage(None, 0, now_ms, UsageGranularity::Minute)
+            .expect("mins");
+        let hours = store
+            .query_usage(None, 0, now_ms, UsageGranularity::Hour)
+            .expect("hours");
+        let days = store
+            .query_usage(None, 0, now_ms, UsageGranularity::Day)
+            .expect("days");
+        assert_eq!(mins.series.len(), 1);
+        assert_eq!(hours.series.len(), 2);
+        assert_eq!(days.series.len(), 3);
+    }
+
+    #[test]
+    fn evaluate_alerts_fires_once_per_period_and_re_arms() {
+        let store = Storage::open_in_memory().expect("open");
+        let app = AppKey::from_exe_path(r"C:\chrome.exe");
+        let day1 = 20_500 * MS_PER_DAY + 3_600_000;
+        let day2 = day1 + MS_PER_DAY;
+
+        let alert = store
+            .upsert_alert(
+                &AlertRule {
+                    id: 0,
+                    app_key: Some(app.clone()),
+                    period: AlertPeriod::Daily,
+                    threshold_bytes: 1_000,
+                    enabled: true,
+                },
+                day1,
+            )
+            .expect("create alert");
+
+        store
+            .record_usage_minute(
+                day1,
+                &[(app.clone(), "Chrome".to_string(), 600, 200)],
+            )
+            .expect("below threshold");
+        assert!(store.evaluate_alerts(day1).expect("eval 1").is_empty());
+
+        store
+            .record_usage_minute(
+                day1 + 60_000,
+                &[(app.clone(), "Chrome".to_string(), 300, 0)],
+            )
+            .expect("cross threshold");
+        let fired = store.evaluate_alerts(day1 + 60_000).expect("eval 2");
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].alert_id, alert.id);
+        assert_eq!(fired[0].used_bytes, 1_100);
+        assert_eq!(fired[0].display_name, "Chrome");
+
+        // Second check in same day must not re-fire.
+        assert!(
+            store
+                .evaluate_alerts(day1 + 120_000)
+                .expect("eval 3")
+                .is_empty()
+        );
+
+        // Next day crosses threshold again -> fires once more.
+        store
+            .record_usage_minute(
+                day2,
+                &[(app.clone(), "Chrome".to_string(), 1_500, 0)],
+            )
+            .expect("day 2 traffic");
+        let fired_day2 = store.evaluate_alerts(day2).expect("eval day 2");
+        assert_eq!(fired_day2.len(), 1);
+        assert_eq!(fired_day2[0].used_bytes, 1_500);
     }
 }

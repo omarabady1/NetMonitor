@@ -1,0 +1,339 @@
+import { Button, ComboBox, LineEdit, ListView, Switch } from "std-widgets.slint";
+import { AlertHistoryRow, AlertRow } from "../models.slint";
+import { Theme } from "../theme.slint";
+
+export component AlertsPage inherits VerticalLayout {
+    in property <bool> connected: false;
+    in property <[string]> target-options: ["All applications (Total)"];
+    in-out property <int> draft-target-index: 0;
+    in-out property <int> draft-period-index: 0;
+    in-out property <string> draft-threshold-value: "1";
+    in-out property <int> draft-threshold-unit: 1;
+    in property <[AlertRow]> alerts;
+    in property <[AlertHistoryRow]> recent-fired;
+
+    callback add-alert();
+    callback toggle-alert-enabled(int, bool);
+    callback delete-alert(int);
+    callback clear-recent-fired();
+
+    spacing: 14px;
+
+    // Create alert form card
+    Rectangle {
+        border-radius: 8px;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "Create usage alert";
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                }
+                Text {
+                    text: "Receive a native Windows notification once per period when combined download + upload usage crosses a threshold";
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+
+                VerticalLayout {
+                    horizontal-stretch: 3;
+                    spacing: 6px;
+                    Text {
+                        text: "Scope";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                    ComboBox {
+                        model: root.target-options;
+                        current-index <=> root.draft-target-index;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+                    Text {
+                        text: "Period";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                    ComboBox {
+                        model: ["Daily", "Weekly", "Monthly"];
+                        current-index <=> root.draft-period-index;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 2;
+                    spacing: 6px;
+                    Text {
+                        text: "Threshold";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "e.g. 5";
+                            text <=> root.draft-threshold-value;
+                        }
+                        ComboBox {
+                            width: 82px;
+                            model: ["MB", "GB"];
+                            current-index <=> root.draft-threshold-unit;
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                Button {
+                    text: "Add alert";
+                    primary: true;
+                    enabled: root.connected;
+                    clicked => { root.add-alert(); }
+                }
+            }
+        }
+    }
+
+    // Configured alerts list card
+    Rectangle {
+        vertical-stretch: 2;
+        border-radius: 8px;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            HorizontalLayout {
+                padding: 14px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Configured alerts";
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: "Evaluated by the background service in real time and deduplicated per calendar period";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+
+            if root.alerts.length == 0 : Rectangle {
+                vertical-stretch: 1;
+                Text {
+                    text: "No alerts configured yet. Add a machine-wide or per-app threshold above.";
+                    font-size: 13px;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.alerts.length > 0 : ListView {
+                vertical-stretch: 1;
+
+                for alert in root.alerts : Rectangle {
+                    height: 54px;
+                    background: touch.has-hover ? Theme.bg-card-hover : transparent;
+
+                    touch := TouchArea {}
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 12px;
+
+                        Image {
+                            source: alert.icon;
+                            width: 24px;
+                            height: 24px;
+                            y: 15px;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 3;
+                            alignment: center;
+                            spacing: 2px;
+
+                            Text {
+                                text: alert.target-name;
+                                font-size: 13px;
+                                font-weight: 500;
+                                color: Theme.text-primary;
+                                overflow: elide;
+                            }
+                            if alert.target-subtitle != "" : Text {
+                                text: alert.target-subtitle;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 80px;
+                            Rectangle {
+                                y: 16px;
+                                width: 74px;
+                                height: 22px;
+                                border-radius: 5px;
+                                background: Theme.accent-up-bg;
+                                Text {
+                                    text: alert.period-text;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.accent-up;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Text {
+                            width: 100px;
+                            text: alert.threshold-text;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+
+                        Switch {
+                            enabled: root.connected;
+                            checked: alert.enabled;
+                            toggled => {
+                                root.toggle-alert-enabled(alert.id, !alert.enabled);
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-top: 11px;
+                            padding-bottom: 11px;
+
+                            Button {
+                                text: "Delete";
+                                enabled: root.connected;
+                                clicked => { root.delete-alert(alert.id); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: parent.width;
+                        height: 1px;
+                        background: Theme.border-subtle;
+                    }
+                }
+            }
+        }
+    }
+
+    // Recent notifications log (visible when at least one alert fired in session)
+    if root.recent-fired.length > 0 : Rectangle {
+        vertical-stretch: 1;
+        min-height: 110px;
+        border-radius: 8px;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.accent-warn;
+
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            HorizontalLayout {
+                padding: 12px;
+                alignment: space-between;
+
+                Text {
+                    text: "Triggered in this session";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.accent-warn;
+                    vertical-alignment: center;
+                }
+
+                Button {
+                    text: "Clear";
+                    clicked => { root.clear-recent-fired(); }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+
+            ListView {
+                vertical-stretch: 1;
+
+                for item in root.recent-fired : Rectangle {
+                    height: 40px;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 10px;
+
+                        Text {
+                            text: item.target-name + " (" + item.period-text + ")";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: item.detail-text;
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: item.time-text;
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

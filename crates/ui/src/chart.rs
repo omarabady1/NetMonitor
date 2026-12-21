@@ -210,6 +210,176 @@ fn make_vertical_gradient(
     )
 }
 
+/// Single historical time bucket for stacked usage bar charts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UsageBucket {
+    /// Downloaded bytes in this bucket.
+    pub bytes_down: u64,
+    /// Uploaded bytes in this bucket.
+    pub bytes_up: u64,
+}
+
+/// Renders a stacked Download + Upload bar chart into a [`slint::Image`] and
+/// returns `(image, y_max_bytes)`.
+pub fn render_usage_bar_chart(
+    buckets: &[UsageBucket],
+    width: u32,
+    height: u32,
+    is_dark: bool,
+) -> (Image, u64) {
+    let w = width.max(64);
+    let h = height.max(32);
+    let mut pixmap = Pixmap::new(w, h).expect("valid chart pixmap");
+
+    let raw_max = buckets
+        .iter()
+        .map(|b| b.bytes_down.saturating_add(b.bytes_up))
+        .max()
+        .unwrap_or(0);
+    let y_max = nice_ceil_bytes(raw_max);
+
+    draw_grid(&mut pixmap, w as f32, h as f32, is_dark);
+
+    if !buckets.is_empty() {
+        let (down_color, up_color) = if is_dark {
+            (
+                Color::from_rgba8(45, 212, 191, 225),
+                Color::from_rgba8(129, 140, 248, 225),
+            )
+        } else {
+            (
+                Color::from_rgba8(13, 148, 136, 225),
+                Color::from_rgba8(79, 70, 229, 225),
+            )
+        };
+        draw_stacked_bars(&mut pixmap, buckets, y_max, down_color, up_color);
+    }
+
+    let buf =
+        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(pixmap.data(), w, h);
+    (Image::from_rgba8(buf), y_max)
+}
+
+fn draw_stacked_bars(
+    pixmap: &mut Pixmap,
+    buckets: &[UsageBucket],
+    y_max: u64,
+    down_color: Color,
+    up_color: Color,
+) {
+    let w = pixmap.width() as f32;
+    let h = pixmap.height() as f32;
+    let pad_top = 10.0f32;
+    let pad_bottom = 4.0f32;
+    let plot_h = (h - pad_top - pad_bottom).max(1.0);
+    let n = buckets.len().max(1) as f32;
+    let slot_w = w / n;
+    let gap = (slot_w * 0.24).clamp(2.0, 14.0);
+    let bar_w = (slot_w - gap).max(2.0);
+    let base_y = h - pad_bottom;
+
+    let mut down_paint = Paint::default();
+    down_paint.set_color(down_color);
+    down_paint.anti_alias = true;
+
+    let mut up_paint = Paint::default();
+    up_paint.set_color(up_color);
+    up_paint.anti_alias = true;
+
+    for (i, bucket) in buckets.iter().enumerate() {
+        let total = bucket.bytes_down.saturating_add(bucket.bytes_up);
+        if total == 0 {
+            continue;
+        }
+        let x = i as f32 * slot_w + gap * 0.5;
+        let down_h = ((bucket.bytes_down as f64 / y_max.max(1) as f64)
+            .clamp(0.0, 1.0) as f32)
+            * plot_h;
+        let up_h = ((bucket.bytes_up as f64 / y_max.max(1) as f64)
+            .clamp(0.0, 1.0) as f32)
+            * plot_h;
+
+        let down_h = if bucket.bytes_down > 0 {
+            down_h.max(2.0)
+        } else {
+            0.0
+        };
+        let up_h = if bucket.bytes_up > 0 {
+            up_h.max(2.0)
+        } else {
+            0.0
+        };
+
+        if down_h > 0.0 {
+            fill_rect(
+                pixmap,
+                x,
+                (base_y - down_h).max(pad_top),
+                bar_w,
+                down_h.min(plot_h),
+                &down_paint,
+            );
+        }
+        if up_h > 0.0 {
+            let up_bottom = (base_y - down_h).max(pad_top);
+            let up_top = (up_bottom - up_h).max(pad_top);
+            let clamped_h = (up_bottom - up_top).max(0.0);
+            if clamped_h > 0.0 {
+                fill_rect(pixmap, x, up_top, bar_w, clamped_h, &up_paint);
+            }
+        }
+    }
+}
+
+fn fill_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    paint: &Paint<'_>,
+) {
+    if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) {
+        pixmap.fill_rect(rect, paint, Transform::identity(), None);
+    }
+}
+
+/// Snaps `peak_bytes` upward to a clean Y-axis ceiling for usage bar charts.
+pub fn nice_ceil_bytes(peak_bytes: u64) -> u64 {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    const LADDER: &[u64] = &[
+        100 * KB,
+        512 * KB,
+        MB,
+        5 * MB,
+        10 * MB,
+        25 * MB,
+        50 * MB,
+        100 * MB,
+        250 * MB,
+        512 * MB,
+        GB,
+        2 * GB,
+        5 * GB,
+        10 * GB,
+        25 * GB,
+        50 * GB,
+        100 * GB,
+        250 * GB,
+        500 * GB,
+        1024 * GB,
+    ];
+    let target = peak_bytes.saturating_add(peak_bytes / 10);
+    for &step in LADDER {
+        if target <= step {
+            return step;
+        }
+    }
+    target.max(1024 * GB)
+}
+
 /// Snaps `peak_bps` upward to a clean chart Y-axis ceiling so the scale stays
 /// visually steady during live updates.
 pub fn nice_ceil_bps(peak_bps: u64) -> u64 {
@@ -269,5 +439,22 @@ mod tests {
         ];
         let (_img, y_max) = render_speed_chart(&samples, 300, 600, 160, true);
         assert!(y_max >= 500_000);
+    }
+
+    #[test]
+    fn renders_usage_bar_chart_without_panicking() {
+        let buckets = vec![
+            UsageBucket {
+                bytes_down: 10 * 1024 * 1024,
+                bytes_up: 2 * 1024 * 1024,
+            },
+            UsageBucket::default(),
+            UsageBucket {
+                bytes_down: 40 * 1024 * 1024,
+                bytes_up: 5 * 1024 * 1024,
+            },
+        ];
+        let (_img, y_max) = render_usage_bar_chart(&buckets, 800, 220, false);
+        assert!(y_max >= 45 * 1024 * 1024);
     }
 }
