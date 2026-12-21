@@ -37,3 +37,8 @@ windivert = "0.6.0"
 windivert-sys = "0.10.0"
 windows = "0.101.0"
 windows-service = "0.8.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
