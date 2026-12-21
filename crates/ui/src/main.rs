@@ -2,20 +2,26 @@
 
 //! Native Windows 11 Fluent desktop UI for NetMonitor built with Slint.
 
+mod autostart;
 mod chart;
 mod controller;
 mod format;
 mod icons;
 mod ipc;
 mod notify;
+mod single_instance;
+mod tray;
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use slint::CloseRequestResponse;
 use tracing_subscriber::EnvFilter;
 
 use crate::controller::UiController;
 use crate::ipc::IpcClient;
+use crate::single_instance::SingleInstanceGuard;
+use crate::tray::{TrayCommand, TrayHandle};
 
 slint::include_modules!();
 
@@ -24,11 +30,20 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
+    let Some(_instance_guard) =
+        SingleInstanceGuard::acquire_or_activate_existing()
+    else {
+        return Ok(());
+    };
+
+    let start_minimized =
+        std::env::args().any(|arg| arg.eq_ignore_ascii_case("--minimized"));
+
     let win = MainWindow::new()?;
-    let win_weak = win.as_weak();
+    let win_weak_ipc = win.as_weak();
 
     let ipc = IpcClient::start(move |event| {
-        let win_weak = win_weak.clone();
+        let win_weak = win_weak_ipc.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(win) = win_weak.upgrade() {
                 dispatch_event(&win, event);
@@ -36,14 +51,29 @@ fn main() -> anyhow::Result<()> {
         });
     });
 
-    let controller = Rc::new(RefCell::new(UiController::new(&win, ipc)));
+    let win_weak_tray = win.as_weak();
+    let tray = TrayHandle::start(move |cmd| {
+        let win_weak = win_weak_tray.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            handle_tray_command(&win_weak, cmd);
+        });
+    });
+
+    let controller =
+        Rc::new(RefCell::new(UiController::new(&win, ipc, tray.clone())));
     EVENT_CONTROLLER.with(|cell| {
         *cell.borrow_mut() = Some(Rc::clone(&controller));
     });
 
-    wire_callbacks(&win, &controller);
-    win.run()?;
+    wire_callbacks(&win, &controller, &tray);
+    wire_close_handler(&win, &controller);
 
+    if !start_minimized {
+        win.show()?;
+    }
+    slint::run_event_loop_until_quit()?;
+
+    tray.shutdown();
     EVENT_CONTROLLER.with(|cell| {
         *cell.borrow_mut() = None;
     });
@@ -63,7 +93,48 @@ fn dispatch_event(win: &MainWindow, event: ipc::UiEvent) {
     });
 }
 
-fn wire_callbacks(win: &MainWindow, controller: &Rc<RefCell<UiController>>) {
+fn handle_tray_command(win_weak: &slint::Weak<MainWindow>, cmd: TrayCommand) {
+    match cmd {
+        TrayCommand::ShowWindow => {
+            if let Some(win) = win_weak.upgrade() {
+                win.window().set_minimized(false);
+                let _ = win.show();
+                single_instance::focus_main_window();
+            }
+        }
+        TrayCommand::TogglePause => {
+            EVENT_CONTROLLER.with(|cell| {
+                if let Some(ctrl) = cell.borrow().as_ref() {
+                    ctrl.borrow().toggle_pause_from_tray();
+                }
+            });
+        }
+        TrayCommand::Quit => {
+            let _ = slint::quit_event_loop();
+        }
+    }
+}
+
+fn wire_close_handler(
+    win: &MainWindow,
+    controller: &Rc<RefCell<UiController>>,
+) {
+    let ctrl = Rc::clone(controller);
+    win.window().on_close_requested(move || {
+        if ctrl.borrow().should_minimize_to_tray() {
+            CloseRequestResponse::HideWindow
+        } else {
+            let _ = slint::quit_event_loop();
+            CloseRequestResponse::HideWindow
+        }
+    });
+}
+
+fn wire_callbacks(
+    win: &MainWindow,
+    controller: &Rc<RefCell<UiController>>,
+    tray: &TrayHandle,
+) {
     {
         let ctrl = Rc::clone(controller);
         let weak = win.as_weak();
@@ -261,6 +332,40 @@ fn wire_callbacks(win: &MainWindow, controller: &Rc<RefCell<UiController>>) {
             if let Some(w) = weak.upgrade() {
                 ctrl.borrow_mut().on_speed_unit_selected(&w, idx);
             }
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        let weak = win.as_weak();
+        win.on_start_with_windows_toggled(move |enabled| {
+            if let Some(w) = weak.upgrade() {
+                ctrl.borrow_mut().on_start_with_windows_toggled(&w, enabled);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        let weak = win.as_weak();
+        win.on_minimize_to_tray_toggled(move |enabled| {
+            if let Some(w) = weak.upgrade() {
+                ctrl.borrow_mut().on_minimize_to_tray_toggled(&w, enabled);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(controller);
+        let weak = win.as_weak();
+        win.on_save_retention(move || {
+            if let Some(w) = weak.upgrade() {
+                ctrl.borrow_mut().on_save_retention(&w);
+            }
+        });
+    }
+    {
+        let tray = tray.clone();
+        win.on_quit_requested(move || {
+            tray.shutdown();
+            let _ = slint::quit_event_loop();
         });
     }
     {

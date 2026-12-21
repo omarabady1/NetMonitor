@@ -11,6 +11,7 @@ use protocol::{
 };
 use slint::{ModelRc, SharedString, VecModel};
 
+use crate::autostart;
 use crate::chart::{
     RateSample, UsageBucket, render_speed_chart, render_usage_bar_chart,
 };
@@ -22,6 +23,7 @@ use crate::format::{
 use crate::icons::IconCache;
 use crate::ipc::{IpcClient, UiEvent};
 use crate::notify;
+use crate::tray::TrayHandle;
 use crate::{
     AlertHistoryRow, AlertRow, AppRow, MainWindow, RuleRow, UsageAppRow,
 };
@@ -41,6 +43,7 @@ const MS_PER_DAY: u64 = 86_400_000;
 /// Owns all UI-thread state for the Slint [`MainWindow`].
 pub struct UiController {
     ipc: IpcClient,
+    tray: TrayHandle,
     icons: IconCache,
     apps_model: Rc<VecModel<AppRow>>,
     rules_model: Rc<VecModel<RuleRow>>,
@@ -49,6 +52,7 @@ pub struct UiController {
     recent_alerts_model: Rc<VecModel<AlertHistoryRow>>,
     alert_targets_model: Rc<VecModel<SharedString>>,
 
+    connected: bool,
     snapshot: Option<Snapshot>,
     rules: HashMap<String, Rule>,
     global_limit: GlobalLimit,
@@ -81,7 +85,7 @@ pub struct UiController {
 
 impl UiController {
     /// Initializes models and empty charts on `win`.
-    pub fn new(win: &MainWindow, ipc: IpcClient) -> Self {
+    pub fn new(win: &MainWindow, ipc: IpcClient, tray: TrayHandle) -> Self {
         let apps_model = Rc::new(VecModel::default());
         let rules_model = Rc::new(VecModel::default());
         let usage_apps_model = Rc::new(VecModel::default());
@@ -101,8 +105,22 @@ impl UiController {
             alert_targets_model.clone(),
         ));
 
+        let initial_settings = Settings {
+            start_with_windows: autostart::is_enabled(),
+            ..Settings::default()
+        };
+        win.set_start_with_windows(initial_settings.start_with_windows);
+        win.set_minimize_to_tray(initial_settings.minimize_to_tray);
+        win.set_retention_minute_days(SharedString::from(
+            initial_settings.retention_minute_days.to_string(),
+        ));
+        win.set_retention_hour_days(SharedString::from(
+            initial_settings.retention_hour_days.to_string(),
+        ));
+
         let controller = Self {
             ipc,
+            tray,
             icons: IconCache::new(),
             apps_model,
             rules_model,
@@ -110,11 +128,12 @@ impl UiController {
             alerts_model,
             recent_alerts_model,
             alert_targets_model,
+            connected: false,
             snapshot: None,
             rules: HashMap::new(),
             global_limit: GlobalLimit::default(),
             paused: false,
-            settings: Settings::default(),
+            settings: initial_settings,
             known_names: HashMap::new(),
             known_exe_paths: HashMap::new(),
             total_history: VecDeque::with_capacity(HISTORY_CAPACITY),
@@ -144,17 +163,20 @@ impl UiController {
     pub fn handle_event(&mut self, win: &MainWindow, event: UiEvent) {
         match event {
             UiEvent::Connected(connected) => {
+                self.connected = connected;
                 win.set_connected(connected);
                 if connected {
                     win.set_error_message(SharedString::new());
                     self.request_usage(win);
                 }
+                self.update_tray();
             }
             UiEvent::Tick(snapshot) => {
                 self.record_tick(snapshot);
                 self.refresh_live_view(win);
                 self.refresh_rules_model();
                 self.refresh_alert_target_options();
+                self.update_tray();
             }
             UiEvent::RulesChanged {
                 global,
@@ -172,6 +194,7 @@ impl UiController {
                 self.sync_global_inputs(win);
                 self.refresh_apps_model();
                 self.refresh_rules_model();
+                self.update_tray();
             }
             UiEvent::Status(status) => {
                 self.paused = status.paused;
@@ -184,15 +207,26 @@ impl UiController {
                     status.version
                 )));
                 self.sync_global_inputs(win);
+                self.update_tray();
             }
-            UiEvent::Settings(settings) => {
+            UiEvent::Settings(mut settings) => {
+                settings.start_with_windows = autostart::is_enabled();
                 self.settings = settings.clone();
                 let theme_idx = theme_to_index(settings.theme);
                 win.invoke_apply_theme_preference(theme_idx);
                 win.set_speed_unit_index(unit_to_index(settings.speed_unit));
+                win.set_start_with_windows(settings.start_with_windows);
+                win.set_minimize_to_tray(settings.minimize_to_tray);
+                win.set_retention_minute_days(SharedString::from(
+                    settings.retention_minute_days.to_string(),
+                ));
+                win.set_retention_hour_days(SharedString::from(
+                    settings.retention_hour_days.to_string(),
+                ));
                 self.refresh_live_view(win);
                 self.refresh_rules_model();
                 self.refresh_usage_chart(win);
+                self.update_tray();
             }
             UiEvent::Usage(report) => {
                 self.apply_usage_report(win, report);
@@ -497,9 +531,112 @@ impl UiController {
         self.settings.speed_unit = index_to_unit(idx);
         self.refresh_live_view(win);
         self.refresh_rules_model();
+        self.update_tray();
         self.ipc.send(RequestPayload::UpdateSettings {
             settings: self.settings.clone(),
         });
+    }
+
+    pub fn on_start_with_windows_toggled(
+        &mut self,
+        win: &MainWindow,
+        enabled: bool,
+    ) {
+        match autostart::set_enabled(enabled) {
+            Ok(()) => {
+                self.settings.start_with_windows = enabled;
+                win.set_start_with_windows(enabled);
+                win.set_error_message(SharedString::new());
+                self.ipc.send(RequestPayload::UpdateSettings {
+                    settings: self.settings.clone(),
+                });
+            }
+            Err(err) => {
+                win.set_start_with_windows(self.settings.start_with_windows);
+                win.set_error_message(SharedString::from(format!(
+                    "Failed to update Windows startup setting: {err}"
+                )));
+            }
+        }
+    }
+
+    pub fn on_minimize_to_tray_toggled(
+        &mut self,
+        win: &MainWindow,
+        enabled: bool,
+    ) {
+        self.settings.minimize_to_tray = enabled;
+        win.set_minimize_to_tray(enabled);
+        self.ipc.send(RequestPayload::UpdateSettings {
+            settings: self.settings.clone(),
+        });
+    }
+
+    pub fn on_save_retention(&mut self, win: &MainWindow) {
+        let min_days = win
+            .get_retention_minute_days()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&d| (1..=365).contains(&d));
+        let hour_days = win
+            .get_retention_hour_days()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&d| (1..=3650).contains(&d));
+
+        let (Some(min_days), Some(hour_days)) = (min_days, hour_days) else {
+            win.set_retention_saved_notice(SharedString::new());
+            win.set_error_message(SharedString::from(
+                "Enter valid day counts (per-minute: 1–365, per-hour: 1–3650).",
+            ));
+            return;
+        };
+
+        self.settings.retention_minute_days = min_days;
+        self.settings.retention_hour_days = hour_days;
+        win.set_error_message(SharedString::new());
+        win.set_retention_saved_notice(SharedString::from(format!(
+            "Saved ({min_days}d minute / {hour_days}d hourly)"
+        )));
+        self.ipc.send(RequestPayload::UpdateSettings {
+            settings: self.settings.clone(),
+        });
+    }
+
+    /// Returns `true` when closing the main window should hide to the system
+    /// tray instead of quitting the application.
+    pub fn should_minimize_to_tray(&self) -> bool {
+        self.settings.minimize_to_tray
+    }
+
+    /// Toggles global shaping pause when invoked from the system tray menu.
+    pub fn toggle_pause_from_tray(&self) {
+        if self.connected {
+            self.ipc.send(RequestPayload::SetPaused {
+                paused: !self.paused,
+            });
+        }
+    }
+
+    fn update_tray(&self) {
+        let tooltip = if !self.connected {
+            "NetMonitor (Service disconnected)".to_string()
+        } else {
+            let unit = self.settings.speed_unit;
+            let (down, up) = self
+                .snapshot
+                .as_ref()
+                .map_or((0, 0), |s| (s.total_down_bps, s.total_up_bps));
+            let suffix = if self.paused { " [Paused]" } else { "" };
+            format!(
+                "NetMonitor{suffix}\n↓ {}  ↑ {}",
+                format_speed(down, unit),
+                format_speed(up, unit),
+            )
+        };
+        self.tray.update_state(tooltip, self.paused, self.connected);
     }
 
     fn record_tick(&mut self, snapshot: Snapshot) {
