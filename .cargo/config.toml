@@ -1,0 +1,2 @@
+[env]
+WINDIVERT_PATH = { value = "third_party/windivert", relative = true }
