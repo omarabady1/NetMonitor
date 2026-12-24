@@ -37,7 +37,7 @@ NetMonitor splits privileged packet capture from the desktop UI:
 
 ### Windows Installer (Recommended)
 
-Run `NetMonitor-Setup-0.1.0-x64.exe` from the release artifacts (built into `dist/`):
+Run `NetMonitor-Setup-0.2.0-x64.exe` from the release artifacts (built into `dist/`):
 
 1. Installs `netmonitor.exe`, `netmonitor-service.exe`, `nmctl.exe`, and unmodified WinDivert 2.2.2-A binaries to `C:\Program Files\NetMonitor`.
 2. Installs and starts the `NetMonitor` Windows Service (`LocalSystem`, auto-start on boot).
@@ -104,8 +104,8 @@ cargo build --workspace
 ```
 
 Outputs into `dist/`:
-- `NetMonitor-Setup-0.1.0-x64.exe` — Windows x64 installer
-- `NetMonitor-0.1.0-x64-portable.zip` — portable archive with all binaries and licenses
+- `NetMonitor-Setup-0.2.0-x64.exe` — Windows x64 installer
+- `NetMonitor-0.2.0-x64-portable.zip` — portable archive with all binaries and licenses
 
 ## Known Limitations
 
