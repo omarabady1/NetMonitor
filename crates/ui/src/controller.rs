@@ -11,6 +11,11 @@ use protocol::{
     UsageReport,
 };
 use slint::{ModelRc, SharedString, VecModel};
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Time::{
+    SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime,
+};
 
 use crate::autostart;
 use crate::chart::{
@@ -80,6 +85,8 @@ pub struct UiController {
     usage_bucket_count: usize,
     usage_buckets: Vec<UsageBucket>,
     usage_all_top_apps: Vec<AppUsageSummary>,
+    /// Bytes downloaded and uploaded since local midnight, as last queried.
+    today_usage: Option<(u64, u64)>,
 
     alerts: Vec<AlertRule>,
     recent_fired: VecDeque<AlertFiredEvent>,
@@ -163,6 +170,7 @@ impl UiController {
             usage_bucket_count: 24,
             usage_buckets: Vec::new(),
             usage_all_top_apps: Vec::new(),
+            today_usage: None,
             alerts: Vec::new(),
             recent_fired: VecDeque::new(),
             alert_target_keys: vec![None],
@@ -247,6 +255,18 @@ impl UiController {
             }
             UiEvent::Usage(report) => {
                 self.apply_usage_report(win, report);
+            }
+            UiEvent::TodayUsage(report) => {
+                self.today_usage = Some(report.series.iter().fold(
+                    (0, 0),
+                    |(down, up): (u64, u64), pt| {
+                        (
+                            down.saturating_add(pt.bytes_down),
+                            up.saturating_add(pt.bytes_up),
+                        )
+                    },
+                ));
+                self.update_tray();
             }
             UiEvent::Alerts(alerts) => {
                 self.alerts = alerts;
@@ -698,6 +718,47 @@ impl UiController {
             up_text: format_speed_compact(up, unit),
             paused: self.paused,
             connected: self.connected,
+            hover_text: self.today_usage_text(),
+        });
+    }
+
+    fn today_usage_text(&self) -> String {
+        if !self.connected {
+            return "NetMonitor service is not connected".to_string();
+        }
+        match self.today_usage {
+            Some((down, up)) => format!(
+                "Today: {}\n↓ {}   ↑ {}",
+                format_bytes(down.saturating_add(up)),
+                format_bytes(down),
+                format_bytes(up),
+            ),
+            None => "Today: …".to_string(),
+        }
+    }
+
+    /// Queries the traffic since local midnight for the speed meter's hover tip.
+    pub fn request_today_usage(&mut self) {
+        if !self.connected {
+            return;
+        }
+        // An old total may be yesterday's, so never show it as today's.
+        self.today_usage = None;
+        let now_ms = unix_now_ms();
+        let from_ms =
+            local_midnight_ms().unwrap_or(now_ms - now_ms % MS_PER_DAY);
+        // Hourly buckets start on UTC hours, which local midnight misses in
+        // time zones with a half-hour offset.
+        let granularity = if from_ms.is_multiple_of(MS_PER_HOUR) {
+            UsageGranularity::Hour
+        } else {
+            UsageGranularity::Minute
+        };
+        self.ipc.send_today_usage(RequestPayload::GetUsage {
+            app_key: None,
+            from_ms,
+            to_ms: now_ms,
+            granularity,
         });
     }
 
@@ -1256,6 +1317,30 @@ impl UiController {
     }
 }
 
+/// Unix time of the last local midnight, honoring daylight saving changes.
+fn local_midnight_ms() -> Option<u64> {
+    const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+    const FILETIME_TICKS_PER_MS: u64 = 10_000;
+
+    let now = unsafe { GetLocalTime() };
+    let midnight = SYSTEMTIME {
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+        ..now
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut file_time = FILETIME::default();
+    unsafe {
+        TzSpecificLocalTimeToSystemTime(None, &midnight, &mut utc).ok()?;
+        SystemTimeToFileTime(&utc, &mut file_time).ok()?;
+    }
+    let ticks = (u64::from(file_time.dwHighDateTime) << 32)
+        | u64::from(file_time.dwLowDateTime);
+    Some(ticks.checked_sub(UNIX_EPOCH_AS_FILETIME)? / FILETIME_TICKS_PER_MS)
+}
+
 fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1404,6 +1489,15 @@ fn compare_apps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_midnight_is_the_last_one() {
+        let midnight = local_midnight_ms().expect("local midnight");
+        let since = unix_now_ms() - midnight;
+        // The day daylight saving time ends is 25 hours long.
+        assert!(since < 25 * MS_PER_HOUR, "{since} ms ago");
+        assert!(midnight.is_multiple_of(15 * MS_PER_MINUTE));
+    }
 
     fn sample_app(key: &str, name: &str, down_bps: u64) -> AppTraffic {
         AppTraffic {

@@ -1,9 +1,15 @@
 //! Native Windows 10/11 embedded taskbar speed meter modeled after
 //! TrafficMonitor's Win11 taskbar window (`SetParent` into `Shell_TrayWnd`,
 //! `LWA_COLORKEY` transparency, and ClearType double-buffered GDI rendering).
+//!
+//! While the RustyFiles dock stands in for the taskbar, the meter is a floating
+//! pill beside it instead (see [`crate::dock`]). A meter window serves one host
+//! for its whole life: when the host changes, or takes the embedded window down
+//! with it, the thread creates a new one.
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use protocol::TaskbarDisplayMode;
 use tracing::warn;
@@ -15,9 +21,11 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
     DEFAULT_CHARSET, DEFAULT_PITCH, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
     DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS,
-    FW_NORMAL, FillRect, GetDC, GetDeviceCaps, GetTextExtentPoint32W,
-    InvalidateRect, LOGPIXELSY, OUT_TT_PRECIS, PAINTSTRUCT, ReleaseDC, SRCCOPY,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    FONT_QUALITY, FW_NORMAL, FillRect, GetDC, GetDeviceCaps, GetMonitorInfoW,
+    GetTextExtentPoint32W, InvalidateRect, LOGPIXELSY,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_TT_PRECIS,
+    PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -26,25 +34,32 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW, GWLP_USERDATA,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer, LWA_COLORKEY,
-    LoadCursorW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetMenuDefaultItem, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW, GA_ROOT,
+    GW_HWNDPREV, GWLP_USERDATA, GetAncestor, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
+    IDC_ARROW, IsWindow, KillTimer, LWA_COLORKEY, LoadCursorW, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
+    SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetMenuDefaultItem, SetParent, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
 };
 use windows::core::PCWSTR;
 
+use crate::bubble::{self, Line, Style};
+use crate::dock::{self, Dock, DockState};
+
 const WIDGET_CLASS: &str = "NetMonitorTaskbarSpeed";
 const WM_APP_REFRESH: u32 = WM_APP + 10;
-const TIMER_SYNC_ID: usize = 1;
+// The pointer comes and goes, and the dock hides, slides and resizes, without
+// telling the meter, so it looks for itself.
+const SYNC_MS: u32 = 250;
+const RECREATE_DELAY: Duration = Duration::from_millis(500);
 
 const MENU_OPEN: usize = 2001;
 const MENU_TOGGLE_MODE: usize = 2002;
@@ -60,6 +75,8 @@ const LIGHT_COLOR_KEY: u32 = 0x00D3_D2D2; // RGB(210, 210, 211)
 /// User actions emitted from the embedded taskbar speed meter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskbarCommand {
+    /// The pointer came to rest on the meter: refresh its hover text.
+    Hovered,
     /// Open and focus the NetMonitor main window.
     ShowWindow,
     /// Toggle between Download-only and Download+Upload display modes.
@@ -87,6 +104,8 @@ pub struct TaskbarWidgetState {
     pub paused: bool,
     /// Whether the background service is connected.
     pub connected: bool,
+    /// Text of the tip shown while the pointer is over the meter.
+    pub hover_text: String,
 }
 
 impl Default for TaskbarWidgetState {
@@ -98,6 +117,7 @@ impl Default for TaskbarWidgetState {
             up_text: "0.0 K/s".to_string(),
             paused: false,
             connected: false,
+            hover_text: String::new(),
         }
     }
 }
@@ -105,11 +125,67 @@ impl Default for TaskbarWidgetState {
 struct SharedWidget {
     state: TaskbarWidgetState,
     hwnd_raw: isize,
+    shutdown: bool,
+}
+
+type CommandSink = Arc<dyn Fn(TaskbarCommand) + Send + Sync>;
+
+/// What a meter window is attached to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Host {
+    Taskbar,
+    Dock,
+}
+
+/// Everything the dock pill's picture depends on.
+#[derive(PartialEq, Eq)]
+struct DrawnPill {
+    rect: RECT,
+    state: TaskbarWidgetState,
+    light: bool,
+}
+
+/// Where the pointer is in relation to the meter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hover {
+    Away,
+    /// Just arrived; the tip follows if the pointer stays.
+    Waiting,
+    Showing,
+    /// The meter was clicked; no tip until the pointer has left.
+    Dismissed,
+}
+
+impl Hover {
+    fn next(self, pointer_over: bool) -> Self {
+        match (self, pointer_over) {
+            (_, false) => Self::Away,
+            (Self::Away, true) => Self::Waiting,
+            (Self::Waiting | Self::Showing, true) => Self::Showing,
+            (Self::Dismissed, true) => Self::Dismissed,
+        }
+    }
+}
+
+/// The tip's window, destroyed when dropped.
+struct Tip {
+    hwnd: HWND,
+    drawn: Option<(RECT, String, bool)>,
+}
+
+impl Drop for Tip {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
 }
 
 struct WidgetUserData {
     shared: Arc<Mutex<SharedWidget>>,
-    on_command: Box<dyn Fn(TaskbarCommand) + Send + Sync>,
+    on_command: CommandSink,
+    host: Host,
+    drawn_pill: Option<DrawnPill>,
+    hover: Hover,
+    tip: Option<Tip>,
     shell_tray_raw: isize,
     embedded: bool,
     shown: bool,
@@ -133,12 +209,13 @@ impl TaskbarWidgetHandle {
         let shared = Arc::new(Mutex::new(SharedWidget {
             state: TaskbarWidgetState::default(),
             hwnd_raw: 0,
+            shutdown: false,
         }));
         let thread_shared = Arc::clone(&shared);
         let _ = std::thread::Builder::new()
             .name("nm-taskbar-meter".to_string())
             .spawn(move || {
-                run_widget_thread(thread_shared, Box::new(on_command));
+                run_widget_thread(thread_shared, Arc::new(on_command));
             });
         Self { shared }
     }
@@ -164,11 +241,12 @@ impl TaskbarWidgetHandle {
 
     /// Destroys the taskbar widget window and stops its background thread.
     pub fn shutdown(&self) {
-        let hwnd_raw = self
-            .shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .hwnd_raw;
+        let hwnd_raw = {
+            let mut guard =
+                self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            guard.hwnd_raw
+        };
         if hwnd_raw != 0 {
             let hwnd = HWND(hwnd_raw as *mut c_void);
             let _ = unsafe {
@@ -180,7 +258,7 @@ impl TaskbarWidgetHandle {
 
 fn run_widget_thread(
     shared: Arc<Mutex<SharedWidget>>,
-    on_command: Box<dyn Fn(TaskbarCommand) + Send + Sync>,
+    on_command: CommandSink,
 ) {
     let hmodule = match unsafe { GetModuleHandleW(None) } {
         Ok(m) => m,
@@ -202,9 +280,27 @@ fn run_widget_thread(
     };
     let _ = unsafe { RegisterClassW(&wc) };
 
+    while run_widget_window(hinstance, &class_name, &shared, &on_command) {
+        std::thread::sleep(RECREATE_DELAY);
+    }
+}
+
+/// Runs one meter window until it is destroyed. Returns whether another one
+/// should take its place.
+fn run_widget_window(
+    hinstance: HINSTANCE,
+    class_name: &[u16],
+    shared: &Arc<Mutex<SharedWidget>>,
+    on_command: &CommandSink,
+) -> bool {
+    let host = wanted_host(&dock::locate());
+    let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    if host == Host::Dock {
+        ex_style |= WS_EX_TOPMOST;
+    }
     let hwnd = match unsafe {
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            ex_style,
             PCWSTR(class_name.as_ptr()),
             PCWSTR::null(),
             WS_POPUP,
@@ -221,12 +317,16 @@ fn run_widget_thread(
         Ok(h) => h,
         Err(err) => {
             warn!(error = %err, "CreateWindowExW failed for taskbar widget");
-            return;
+            return false;
         }
     };
 
     {
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutdown {
+            let _ = unsafe { DestroyWindow(hwnd) };
+            return false;
+        }
         guard.hwnd_raw = hwnd.0 as isize;
     }
 
@@ -235,11 +335,18 @@ fn run_widget_thread(
         unsafe { RegisterWindowMessageW(PCWSTR(tb_msg.as_ptr())) };
 
     let light_taskbar = is_light_taskbar();
-    apply_color_key(hwnd, light_taskbar);
+    // The dock's pill is composited per pixel, which a color key would prevent.
+    if host == Host::Taskbar {
+        apply_color_key(hwnd, light_taskbar);
+    }
 
     let user_data = Box::new(WidgetUserData {
-        shared: Arc::clone(&shared),
-        on_command,
+        shared: Arc::clone(shared),
+        on_command: Arc::clone(on_command),
+        host,
+        drawn_pill: None,
+        hover: Hover::Away,
+        tip: None,
         shell_tray_raw: 0,
         embedded: false,
         shown: false,
@@ -251,18 +358,41 @@ fn run_widget_thread(
     let user_ptr = Box::into_raw(user_data);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_ptr as isize);
-        let _ = SetTimer(Some(hwnd), TIMER_SYNC_ID, 1_000, None);
     }
+    // The timer belongs to the thread, not the window: when the process owning
+    // the taskbar dies, the embedded window goes with it without a WM_DESTROY.
+    let timer = unsafe { SetTimer(None, 0, SYNC_MS, None) };
 
     sync_layout(hwnd, unsafe { &mut *user_ptr }, true);
 
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        if msg.message == WM_TIMER && msg.wParam.0 == timer {
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                break;
+            }
+            let data = unsafe { &mut *user_ptr };
+            sync_layout(hwnd, data, false);
+            sync_hover(hwnd, data);
+            sync_tip(hwnd, data);
+            continue;
+        }
         let _ = unsafe { TranslateMessage(&msg) };
         unsafe { DispatchMessageW(&msg) };
     }
 
+    let _ = unsafe { KillTimer(None, timer) };
     let _ = unsafe { Box::from_raw(user_ptr) };
+    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    guard.hwnd_raw = 0;
+    !guard.shutdown
+}
+
+fn wanted_host(dock: &DockState) -> Host {
+    match dock {
+        DockState::Absent => Host::Taskbar,
+        DockState::Hidden | DockState::Visible(_) => Host::Dock,
+    }
 }
 
 unsafe extern "system" fn widget_wnd_proc(
@@ -288,29 +418,25 @@ unsafe extern "system" fn widget_wnd_proc(
     match msg {
         WM_APP_REFRESH => {
             sync_layout(hwnd, data, true);
-            LRESULT(0)
-        }
-        WM_TIMER => {
-            if wparam.0 == TIMER_SYNC_ID {
-                sync_layout(hwnd, data, false);
-            }
+            sync_tip(hwnd, data);
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
+        WM_PAINT if data.host == Host::Taskbar => {
             paint_widget(hwnd, data);
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+            dismiss_tip(data);
             (data.on_command)(TaskbarCommand::ShowWindow);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            dismiss_tip(data);
             show_context_menu(hwnd, data);
             LRESULT(0)
         }
         WM_CLOSE => {
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_SYNC_ID) };
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
@@ -331,18 +457,286 @@ fn sync_layout(hwnd: HWND, data: &mut WidgetUserData, force_redraw: bool) {
         .clone();
 
     if !state.visible {
-        if data.shown {
-            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-            data.shown = false;
-        }
+        hide_widget(hwnd, data);
         return;
     }
 
-    let Some(shell_tray) = find_shell_tray() else {
-        if data.shown {
-            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-            data.shown = false;
+    let dock = dock::locate();
+    if wanted_host(&dock) != data.host {
+        // The widget thread puts up a window for the new host.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return;
+    }
+    match (data.host, dock) {
+        (Host::Taskbar, _) => {
+            sync_on_taskbar(hwnd, data, &state, force_redraw);
         }
+        (Host::Dock, DockState::Visible(dock)) => {
+            sync_beside_dock(hwnd, data, state, &dock);
+        }
+        (Host::Dock, _) => hide_widget(hwnd, data),
+    }
+}
+
+fn hide_widget(hwnd: HWND, data: &mut WidgetUserData) {
+    if data.shown {
+        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        data.shown = false;
+    }
+}
+
+fn sync_beside_dock(
+    hwnd: HWND,
+    data: &mut WidgetUserData,
+    state: TaskbarWidgetState,
+    dock: &Dock,
+) {
+    let light = is_light_taskbar();
+    let (lines, sample) = pill_lines(&state, light);
+    let style = Style::pill(lines.len(), dock.height());
+    let width = bubble::measure(&lines, sample, &style);
+    let Some(rect) = dock.slot(width) else {
+        hide_widget(hwnd, data);
+        return;
+    };
+
+    let next = DrawnPill { rect, state, light };
+    if data.drawn_pill.as_ref() != Some(&next) {
+        if let Err(err) = bubble::draw(hwnd, rect, &lines, &style, light) {
+            warn!(error = %err, "failed to draw the dock speed meter");
+            return;
+        }
+        data.drawn_pill = Some(next);
+    }
+    if !data.shown {
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
+        data.shown = true;
+    }
+
+    // Stay right above the island: over the bar the dock may draw behind it,
+    // and under menus and other windows that belong on top.
+    let above = unsafe { GetWindow(dock.right_hwnd, GW_HWNDPREV) }.ok();
+    if above != Some(hwnd) {
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(above.unwrap_or(HWND_TOPMOST)),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+    }
+}
+
+fn dismiss_tip(data: &mut WidgetUserData) {
+    data.hover = Hover::Dismissed;
+    data.tip = None;
+}
+
+fn sync_hover(hwnd: HWND, data: &mut WidgetUserData) {
+    let next = data.hover.next(data.shown && is_pointer_over(hwnd, data));
+    if next == Hover::Waiting {
+        (data.on_command)(TaskbarCommand::Hovered);
+    }
+    data.hover = next;
+}
+
+/// Looks at the pointer instead of waiting for mouse messages, which the
+/// taskbar meter only gets on the digits: its background is see-through.
+fn is_pointer_over(hwnd: HWND, data: &WidgetUserData) -> bool {
+    let mut pt = POINT::default();
+    let mut rect = RECT::default();
+    let located = unsafe {
+        GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok()
+    };
+    if !located
+        || !(rect.left..rect.right).contains(&pt.x)
+        || !(rect.top..rect.bottom).contains(&pt.y)
+    {
+        return false;
+    }
+    // Something else, such as a menu or a full-screen app, may be in front.
+    let under = unsafe { WindowFromPoint(pt) };
+    under == hwnd
+        || (data.embedded
+            && unsafe { GetAncestor(under, GA_ROOT) }.0 as isize
+                == data.shell_tray_raw)
+}
+
+/// Shows, updates or removes the tip to match the hover state.
+fn sync_tip(hwnd: HWND, data: &mut WidgetUserData) {
+    let text = data
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .state
+        .hover_text
+        .clone();
+    let mut meter = RECT::default();
+    if data.hover != Hover::Showing
+        || !data.shown
+        || text.is_empty()
+        || unsafe { GetWindowRect(hwnd, &mut meter) }.is_err()
+    {
+        data.tip = None;
+        return;
+    }
+
+    let light = is_light_taskbar();
+    let dpi = system_dpi();
+    let style = Style::tip(dpi);
+    let color = if light {
+        rgb(26, 26, 26)
+    } else {
+        rgb(255, 255, 255)
+    };
+    let lines: Vec<Line> = text
+        .lines()
+        .map(|line| Line {
+            text: line.to_string(),
+            color,
+        })
+        .collect();
+    let size = SIZE {
+        cx: bubble::measure(&lines, "", &style),
+        cy: style.height(lines.len()),
+    };
+    let rect = place_tip(meter, size, monitor_rect(hwnd), scale_px(8, dpi));
+
+    if data.tip.is_none() {
+        data.tip = create_tip();
+    }
+    let Some(tip) = data.tip.as_mut() else {
+        return;
+    };
+    let next = Some((rect, text, light));
+    if tip.drawn == next {
+        return;
+    }
+    if let Err(err) = bubble::draw(tip.hwnd, rect, &lines, &style, light) {
+        warn!(error = %err, "failed to draw the speed meter tip");
+        return;
+    }
+    if tip.drawn.is_none() {
+        let _ = unsafe { ShowWindow(tip.hwnd, SW_SHOWNA) };
+    }
+    tip.drawn = next;
+}
+
+fn create_tip() -> Option<Tip> {
+    // Without user data the window procedure leaves everything to Windows.
+    let class_name = to_wide_nul(WIDGET_CLASS);
+    let created = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    match created {
+        Ok(hwnd) => Some(Tip { hwnd, drawn: None }),
+        Err(err) => {
+            warn!(error = %err, "CreateWindowExW failed for the meter tip");
+            None
+        }
+    }
+}
+
+/// Centers the tip above the meter, or below it when the taskbar is at the
+/// top, without leaving the monitor.
+fn place_tip(meter: RECT, size: SIZE, monitor: RECT, gap: i32) -> RECT {
+    let centered = (meter.left + meter.right - size.cx) / 2;
+    let left = centered
+        .min(monitor.right - gap - size.cx)
+        .max(monitor.left + gap);
+    let above = meter.top - gap - size.cy;
+    let top = if above >= monitor.top {
+        above
+    } else {
+        meter.bottom + gap
+    };
+    RECT {
+        left,
+        top,
+        right: left + size.cx,
+        bottom: top + size.cy,
+    }
+}
+
+fn monitor_rect(hwnd: HWND) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(monitor, &mut info);
+    }
+    info.rcMonitor
+}
+
+/// The pill's lines, and the widest text they normally hold.
+fn pill_lines(
+    state: &TaskbarWidgetState,
+    light: bool,
+) -> (Vec<Line>, &'static str) {
+    let (down_color, up_color) = pick_text_colors(state, light);
+    let speed = |text: &str| {
+        if state.connected {
+            text.to_string()
+        } else {
+            "—".to_string()
+        }
+    };
+    let down = speed(&state.down_text);
+    match state.mode {
+        TaskbarDisplayMode::DownloadOnly => (
+            vec![Line {
+                text: down,
+                color: down_color,
+            }],
+            "999.9 K/s",
+        ),
+        TaskbarDisplayMode::DownloadAndUpload => (
+            vec![
+                Line {
+                    text: format!("↓ {down}"),
+                    color: down_color,
+                },
+                Line {
+                    text: format!("↑ {}", speed(&state.up_text)),
+                    color: up_color,
+                },
+            ],
+            "↓ 999.9 K/s",
+        ),
+    }
+}
+
+fn sync_on_taskbar(
+    hwnd: HWND,
+    data: &mut WidgetUserData,
+    state: &TaskbarWidgetState,
+    force_redraw: bool,
+) {
+    let Some(shell_tray) = find_shell_tray() else {
+        hide_widget(hwnd, data);
         return;
     };
 
@@ -482,7 +876,7 @@ fn measure_widget_size(mode: TaskbarDisplayMode, dpi: i32) -> (i32, i32) {
     };
 
     let dc = unsafe { GetDC(None) };
-    let font = create_segoe_font(pt_size, dpi);
+    let font = create_segoe_font(points_to_px(pt_size, dpi), CLEARTYPE_QUALITY);
     let old = unsafe { SelectObject(dc, font.into()) };
     let wide: Vec<u16> = sample.encode_utf16().collect();
     let mut extent = SIZE::default();
@@ -541,7 +935,8 @@ fn paint_widget(hwnd: HWND, data: &WidgetUserData) {
 
     match state.mode {
         TaskbarDisplayMode::DownloadOnly => {
-            let font = create_segoe_font(11, dpi);
+            let font =
+                create_segoe_font(points_to_px(11, dpi), CLEARTYPE_QUALITY);
             let old_font = unsafe { SelectObject(mem_dc, font.into()) };
             let text = if state.connected {
                 state.down_text.as_str()
@@ -565,7 +960,8 @@ fn paint_widget(hwnd: HWND, data: &WidgetUserData) {
             }
         }
         TaskbarDisplayMode::DownloadAndUpload => {
-            let font = create_segoe_font(9, dpi);
+            let font =
+                create_segoe_font(points_to_px(9, dpi), CLEARTYPE_QUALITY);
             let old_font = unsafe { SelectObject(mem_dc, font.into()) };
             let mid = h / 2;
             let down_line = if state.connected {
@@ -634,15 +1030,19 @@ fn draw_cleartype_line(
     }
 }
 
-fn create_segoe_font(
-    point_size: i32,
-    dpi: i32,
+fn points_to_px(point_size: i32, dpi: i32) -> i32 {
+    (point_size * dpi + 36) / 72
+}
+
+/// Creates the readout's font with an em height of `px` pixels.
+pub fn create_segoe_font(
+    px: i32,
+    quality: FONT_QUALITY,
 ) -> windows::Win32::Graphics::Gdi::HFONT {
-    let lf_height = -((point_size * dpi + 36) / 72);
     let face = to_wide_nul("Segoe UI");
     unsafe {
         CreateFontW(
-            lf_height,
+            -px,
             0,
             0,
             0,
@@ -653,7 +1053,7 @@ fn create_segoe_font(
             DEFAULT_CHARSET,
             OUT_TT_PRECIS,
             CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
+            quality,
             (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
             PCWSTR(face.as_ptr()),
         )
@@ -727,7 +1127,7 @@ fn show_context_menu(hwnd: HWND, data: &WidgetUserData) {
     } else {
         "Pause all limits"
     });
-    let hide_label = to_wide_nul("Hide taskbar speed meter");
+    let hide_label = to_wide_nul("Hide speed meter");
     let quit_label = to_wide_nul("Quit NetMonitor");
 
     let pause_flags = if !state.connected {
@@ -864,6 +1264,41 @@ mod tests {
         assert_eq!(scale_px(32, 96), 32);
         assert_eq!(scale_px(32, 120), 40);
         assert_eq!(scale_px(32, 144), 48);
+    }
+
+    #[test]
+    fn tip_waits_for_the_pointer_to_rest_and_stays_away_after_a_click() {
+        assert_eq!(Hover::Away.next(true), Hover::Waiting);
+        assert_eq!(Hover::Waiting.next(true), Hover::Showing);
+        assert_eq!(Hover::Showing.next(true), Hover::Showing);
+        assert_eq!(Hover::Showing.next(false), Hover::Away);
+        assert_eq!(Hover::Dismissed.next(true), Hover::Dismissed);
+        assert_eq!(Hover::Dismissed.next(false), Hover::Away);
+    }
+
+    #[test]
+    fn tip_is_centered_above_the_meter_and_kept_on_the_monitor() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let monitor = rect(0, 0, 1920, 1080);
+        let size = SIZE { cx: 160, cy: 52 };
+        assert_eq!(
+            place_tip(rect(1494, 1033, 1574, 1076), size, monitor, 8),
+            rect(1454, 973, 1614, 1025)
+        );
+        assert_eq!(
+            place_tip(rect(1850, 1033, 1920, 1076), size, monitor, 8).right,
+            1912
+        );
+        assert_eq!(
+            place_tip(rect(900, 0, 980, 48), size, monitor, 8).top,
+            56,
+            "below a taskbar at the top"
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Background auto-reconnecting named-pipe IPC bridge for the Slint desktop UI.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -34,6 +35,8 @@ pub enum UiEvent {
     Settings(Settings),
     /// Historical usage report response received.
     Usage(UsageReport),
+    /// Answer to [`IpcClient::send_today_usage`].
+    TodayUsage(UsageReport),
     /// Full list of configured usage alerts loaded.
     Alerts(Vec<AlertRule>),
     /// Single created or updated alert rule saved.
@@ -44,10 +47,18 @@ pub enum UiEvent {
     Error(String),
 }
 
+/// A request and where its answer goes.
+struct Outgoing {
+    payload: RequestPayload,
+    /// Deliver the usage report as [`UiEvent::TodayUsage`], so that it does not
+    /// replace the one on the Usage page.
+    for_today: bool,
+}
+
 /// Non-blocking IPC sender handle used by Slint UI callbacks.
 #[derive(Clone)]
 pub struct IpcClient {
-    cmd_tx: mpsc::UnboundedSender<RequestPayload>,
+    cmd_tx: mpsc::UnboundedSender<Outgoing>,
 }
 
 impl IpcClient {
@@ -70,12 +81,23 @@ impl IpcClient {
 
     /// Queues an IPC request to be sent to `netmonitor-service`.
     pub fn send(&self, payload: RequestPayload) {
-        let _ = self.cmd_tx.send(payload);
+        let _ = self.cmd_tx.send(Outgoing {
+            payload,
+            for_today: false,
+        });
+    }
+
+    /// Queues a usage query answered by [`UiEvent::TodayUsage`].
+    pub fn send_today_usage(&self, query: RequestPayload) {
+        let _ = self.cmd_tx.send(Outgoing {
+            payload: query,
+            for_today: true,
+        });
     }
 }
 
 async fn supervisor(
-    mut cmd_rx: mpsc::UnboundedReceiver<RequestPayload>,
+    mut cmd_rx: mpsc::UnboundedReceiver<Outgoing>,
     on_event: impl Fn(UiEvent),
 ) {
     let mut backoff_ms = 500u64;
@@ -153,10 +175,11 @@ async fn connect_and_handshake()
 
 async fn run_session(
     mut framed: Framed<NamedPipeClient, LengthDelimitedCodec>,
-    cmd_rx: &mut mpsc::UnboundedReceiver<RequestPayload>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Outgoing>,
     on_event: &impl Fn(UiEvent),
 ) -> Result<(), String> {
     let mut next_id = 1u64;
+    let mut today_ids = HashSet::new();
     for init in [
         RequestPayload::Subscribe,
         RequestPayload::GetStatus,
@@ -174,11 +197,14 @@ async fn run_session(
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
-                let Some(payload) = cmd else {
+                let Some(Outgoing { payload, for_today }) = cmd else {
                     break;
                 };
                 let id = next_id;
                 next_id += 1;
+                if for_today {
+                    today_ids.insert(id);
+                }
                 send_msg(&mut framed, &ClientMessage::Request { id, payload }).await?;
             }
             frame = framed.next() => {
@@ -187,6 +213,18 @@ async fn run_session(
                 };
                 let bytes = frame.map_err(|e| e.to_string())?;
                 match serde_json::from_slice::<ServerMessage>(&bytes) {
+                    Ok(ServerMessage::Response { id, result })
+                        if today_ids.remove(&id) =>
+                    {
+                        match result {
+                            Ok(ResponseData::Usage(report)) => {
+                                on_event(UiEvent::TodayUsage(report));
+                            }
+                            other => {
+                                debug!(?other, "today's usage unavailable");
+                            }
+                        }
+                    }
                     Ok(msg) => dispatch_server_msg(msg, on_event),
                     Err(err) => warn!(error = %err, "invalid IPC frame"),
                 }

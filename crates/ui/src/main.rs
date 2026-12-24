@@ -3,8 +3,11 @@
 //! Native Windows 11 Fluent desktop UI for NetMonitor built with Slint.
 
 mod autostart;
+mod bubble;
 mod chart;
 mod controller;
+mod dock;
+
 mod format;
 mod icons;
 mod ipc;
@@ -137,6 +140,13 @@ fn handle_taskbar_command(
     match cmd {
         TaskbarCommand::ShowWindow => {
             handle_tray_command(win_weak, TrayCommand::ShowWindow);
+        }
+        TaskbarCommand::Hovered => {
+            EVENT_CONTROLLER.with(|cell| {
+                if let Some(ctrl) = cell.borrow().as_ref() {
+                    ctrl.borrow_mut().request_today_usage();
+                }
+            });
         }
         TaskbarCommand::ToggleMode => {
             if let Some(win) = win_weak.upgrade() {
